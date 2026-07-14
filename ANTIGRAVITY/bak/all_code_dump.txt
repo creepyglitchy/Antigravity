@@ -1,0 +1,4108 @@
+=========================================
+       FULL PROJECT CODE DUMP            
+=========================================
+
+=========================================
+FILE: backend_main.py 
+PATH: E:\Development\ANTIGRAVITY\New folder\backend_main.py 
+=========================================
+"""
+ANTIGRAVITY AI CODE ENVIRONMENT - BACKEND SERVER
+With robust creation block parser
+"""
+
+import os
+import sys
+import json
+import re
+import subprocess
+from flask import Flask, render_template, request, jsonify, Response, stream_with_context
+from flask_cors import CORS
+from indexer import CodeIndexer
+from patch_engine import PatchEngine
+from llm_provider import MockProvider, DeepSeekSeleniumProvider, DirectAPIProvider
+
+app = Flask(__name__, template_folder='templates', static_folder='static')
+CORS(app)
+
+WORKSPACE_PATH = os.path.abspath(os.path.dirname(__file__))
+indexer = CodeIndexer(WORKSPACE_PATH)
+patch_engine = PatchEngine(WORKSPACE_PATH)
+
+CONFIG_PATH = os.path.join(WORKSPACE_PATH, ".antigravity", "config.json")
+os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+
+deepseek_provider = None
+
+
+def load_config():
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except:
+            pass
+    return {
+        "provider": "mock",
+        "email": "",
+        "password": "",
+        "api_key": "",
+        "api_model": "gpt-4o",
+        "api_endpoint": "https://api.openai.com/v1/chat/completions",
+        "deepthink": False,
+        "search": False,
+        "expert": True,
+        "vision": False
+    }
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, indent=4)
+
+
+# ==================== ROUTES ====================
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+
+# ==================== FILE OPERATIONS ====================
+
+@app.route('/api/files/tree', methods=['GET'])
+def get_file_tree():
+    indexer.index_workspace()
+    ignore_dirs = {'.git', '__pycache__', 'node_modules', '.antigravity', 'venv', '.gemini', 'MODEL', '.chrome_profile'}
+
+    def build_tree(path):
+        name = os.path.basename(path)
+        if os.path.isdir(path):
+            children = []
+            try:
+                for entry in os.scandir(path):
+                    if entry.name not in ignore_dirs:
+                        children.append(build_tree(entry.path))
+            except OSError:
+                pass
+            children.sort(key=lambda x: (x['type'] != 'dir', x['name'].lower()))
+            return {
+                "name": name,
+                "type": "dir",
+                "path": os.path.relpath(path, WORKSPACE_PATH),
+                "children": children
+            }
+        else:
+            return {
+                "name": name,
+                "type": "file",
+                "path": os.path.relpath(path, WORKSPACE_PATH)
+            }
+
+    tree = []
+    try:
+        for entry in os.scandir(WORKSPACE_PATH):
+            if entry.name not in ignore_dirs:
+                tree.append(build_tree(entry.path))
+    except OSError:
+        pass
+    tree.sort(key=lambda x: (x['type'] != 'dir', x['name'].lower()))
+    return jsonify(tree)
+
+
+@app.route('/api/files/read', methods=['POST'])
+def read_file_content():
+    data = request.json or {}
+    rel_path = data.get('path', '')
+    abs_path = os.path.join(WORKSPACE_PATH, rel_path)
+    if not os.path.exists(abs_path) or os.path.isdir(abs_path):
+        return jsonify({"error": "File not found"}), 404
+    try:
+        with open(abs_path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+        return jsonify({"path": rel_path, "content": content})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/files/save', methods=['POST'])
+def save_file_content():
+    data = request.json or {}
+    rel_path = data.get('path', '')
+    content = data.get('content', '')
+    abs_path = os.path.join(WORKSPACE_PATH, rel_path)
+    try:
+        patch_engine.create_checkpoint(abs_path, description=f"Manual edit to {os.path.basename(rel_path)}")
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        with open(abs_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+        indexer.index_workspace()
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/files/create', methods=['POST'])
+def create_file_or_dir():
+    data = request.json or {}
+    rel_path = data.get('path', '')
+    is_dir = data.get('is_dir', False)
+    abs_path = os.path.join(WORKSPACE_PATH, rel_path)
+    try:
+        if is_dir:
+            os.makedirs(abs_path, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            with open(abs_path, 'w', encoding='utf-8') as f:
+                f.write('')
+        indexer.index_workspace()
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/api/files/delete', methods=['POST'])
+def delete_file_or_dir():
+    data = request.json or {}
+    rel_path = data.get('path', '')
+    abs_path = os.path.join(WORKSPACE_PATH, rel_path)
+    try:
+        if os.path.isdir(abs_path):
+            import shutil
+            shutil.rmtree(abs_path)
+        elif os.path.exists(abs_path):
+            os.remove(abs_path)
+        indexer.index_workspace()
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ==================== GIT ====================
+
+@app.route('/api/git/status', methods=['GET'])
+def get_git_status():
+    try:
+        res = subprocess.run(['git', 'status', '--porcelain'], capture_output=True, text=True, cwd=WORKSPACE_PATH)
+        lines = res.stdout.strip().split('\n')
+        status_map = []
+        for line in lines:
+            if not line.strip():
+                continue
+            state = line[:2]
+            fpath = line[3:]
+            status_map.append({"path": fpath, "status": state})
+        return jsonify(status_map)
+    except:
+        return jsonify([])
+
+
+# ==================== SEARCH ====================
+
+@app.route('/api/search/grep', methods=['POST'])
+def grep_search():
+    data = request.json or {}
+    query = data.get('query', '')
+    if not query:
+        return jsonify([])
+    results = []
+    ignore_dirs = {'.git', '__pycache__', 'node_modules', '.antigravity', 'venv', '.gemini', '.chrome_profile'}
+    for root, dirs, files in os.walk(WORKSPACE_PATH):
+        dirs[:] = [d for d in dirs if d not in ignore_dirs]
+        for file in files:
+            abs_path = os.path.join(root, file)
+            rel_path = os.path.relpath(abs_path, WORKSPACE_PATH)
+            try:
+                with open(abs_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    for idx, line in enumerate(f):
+                        if query.lower() in line.lower():
+                            results.append({
+                                "file": rel_path,
+                                "line": idx + 1,
+                                "content": line.strip()
+                            })
+            except:
+                pass
+    return jsonify(results)
+
+
+@app.route('/api/search/symbols', methods=['POST'])
+def symbol_search():
+    data = request.json or {}
+    query = data.get('query', '')
+    return jsonify(indexer.search_symbols(query))
+
+
+@app.route('/api/search/references', methods=['POST'])
+def find_references():
+    data = request.json or {}
+    symbol = data.get('symbol', '')
+    return jsonify(indexer.find_references(symbol))
+
+
+# ==================== TERMINAL ====================
+
+@app.route('/api/terminal/run', methods=['POST'])
+def run_command():
+    data = request.json or {}
+    cmd = data.get('command', '')
+    if not cmd:
+        return jsonify({"error": "Empty command"}), 400
+
+    def generate_cmd():
+        try:
+            p = subprocess.Popen(
+                cmd,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                cwd=WORKSPACE_PATH,
+                bufsize=1
+            )
+            yield f"data: {json.dumps({'event': 'start', 'cmd': cmd})}\n\n"
+            for line in p.stdout:
+                yield f"data: {json.dumps({'event': 'output', 'text': line})}\n\n"
+            p.wait()
+            yield f"data: {json.dumps({'event': 'end', 'code': p.returncode})}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'event': 'error', 'text': str(e)})}\n\n"
+
+    return Response(stream_with_context(generate_cmd()), mimetype='text/event-stream')
+
+
+# ==================== CHECKPOINTS ====================
+
+@app.route('/api/checkpoints/list', methods=['GET'])
+def list_checkpoints():
+    patch_engine.load_manifest()
+    return jsonify(patch_engine.manifest)
+
+
+@app.route('/api/checkpoints/undo', methods=['POST'])
+def undo_checkpoint():
+    success, msg = patch_engine.undo()
+    indexer.index_workspace()
+    return jsonify({"success": success, "message": msg})
+
+
+# ==================== AI CONFIG ====================
+
+@app.route('/api/ai/config', methods=['GET', 'POST'])
+def manage_ai_config():
+    global deepseek_provider
+
+    if request.method == 'POST':
+        cfg = request.json or {}
+        save_config(cfg)
+
+        if cfg.get('provider') == 'selenium':
+            if deepseek_provider:
+                deepseek_provider.close()
+                deepseek_provider = None
+
+        return jsonify({"success": True})
+
+    return jsonify(load_config())
+
+
+@app.route('/api/ai/modes', methods=['POST'])
+def set_ai_modes():
+    global deepseek_provider
+    data = request.json or {}
+
+    deepthink = data.get('deepthink', False)
+    search = data.get('search', False)
+    expert = data.get('expert', True)
+    vision = data.get('vision', False)
+
+    cfg = load_config()
+    cfg['deepthink'] = deepthink
+    cfg['search'] = search
+    cfg['expert'] = expert
+    cfg['vision'] = vision
+    save_config(cfg)
+
+    if deepseek_provider and deepseek_provider.bot and deepseek_provider.bot.logged_in:
+        deepseek_provider.set_modes(deepthink=deepthink, search=search, expert=expert, vision=vision)
+
+    return jsonify({
+        "success": True,
+        "modes": {
+            "deepthink": deepthink,
+            "search": search,
+            "expert": expert,
+            "vision": vision
+        }
+    })
+
+
+# ==================== AI CHAT ====================
+
+@app.route('/api/ai/chat', methods=['POST'])
+def ai_chat():
+    global deepseek_provider
+
+    data = request.json or {}
+    user_msg = data.get('message', '')
+
+    if not user_msg:
+        return jsonify({"error": "No message provided"}), 400
+
+    active_file = data.get('active_file', '')
+    workspace_context = ""
+    if active_file:
+        abs_path = os.path.join(WORKSPACE_PATH, active_file)
+        if os.path.exists(abs_path):
+            try:
+                with open(abs_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    code = f.read()
+                workspace_context = f"### Current file: {active_file}\n```\n{code}\n```\n"
+            except:
+                pass
+
+   system_prompt = (
+    "You are Antigravity, an AI coding assistant.\n\n"
+    "## CRITICAL: FILE CREATION\n"
+    "When creating files, use this exact format:\n\n"
+    "```language\n"
+    "[code content]\n"
+    "```\n\n"
+    "Example:\n"
+    "```html\n"
+    "<!DOCTYPE html>\n"
+    "<html><body><h1>Hello</h1></body></html>\n"
+    "```\n\n"
+    "```css\n"
+    "body { background: #0d1117; color: white; }\n"
+    "```\n\n"
+    "RULES:\n"
+    "- Use triple backticks with language identifier (html, css, py, etc.)\n"
+    "- Put real code - no placeholders\n"
+    "- Separate multiple files with blank lines\n\n"
+    "## MODIFYING CODE\n"
+    "Use this patch format:\n"
+    "```diff\n"
+    "<<<<<<< SEARCH\n"
+    "[exact code to replace]\n"
+    "=======\n"
+    "[new code]\n"
+    ">>>>>>> REPLACE\n"
+    "```\n\n"
+    "## GUIDELINES\n"
+    "- Be concise and direct\n"
+    "- Use ## headers, - bullets, and `code` for file names\n"
+    "- No emojis\n"
+    "- Show only code changes, no lengthy explanations"
+)
+
+    user_prompt = f"{workspace_context}\nUser Request: {user_msg}"
+
+    if any(word in user_msg.lower() for word in ["create", "new file", "make"]):
+        user_prompt += "\n\nREMINDER: Use creation blocks:\nfile: filename.ext\n#++#++#\ncode\n+##+##+"
+
+    cfg = load_config()
+    prov_name = cfg.get("provider", "mock")
+
+    try:
+        if prov_name == "selenium":
+            if deepseek_provider is None:
+                email = cfg.get("email", "")
+                password = cfg.get("password", "")
+                if not email or not password:
+                    return jsonify({"error": "DeepSeek credentials not configured"}), 400
+                deepseek_provider = DeepSeekSeleniumProvider(
+                    email=email, password=password, headless=False
+                )
+            provider = deepseek_provider
+        elif prov_name == "direct_api":
+            provider = DirectAPIProvider(
+                api_key=cfg.get("api_key", ""),
+                model=cfg.get("api_model", "gpt-4o"),
+                endpoint=cfg.get("api_endpoint", "https://api.openai.com/v1/chat/completions")
+            )
+        else:
+            provider = MockProvider()
+
+        def generate_chat():
+            try:
+                for chunk in provider.stream_response(system_prompt, user_prompt, user_msg):
+                    if chunk and chunk != "[DONE]":
+                        yield f"data: {json.dumps({'text': chunk})}\n\n"
+                yield f"data: {json.dumps({'text': '', 'done': True})}\n\n"
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+        return Response(
+            stream_with_context(generate_chat()),
+            mimetype='text/event-stream',
+            headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'}
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ==================== AI PATCH OPERATIONS ====================
+
+@app.route('/api/ai/apply_patch', methods=['POST'])
+def apply_patch():
+    data = request.json or {}
+    patches_text = data.get('patches_text', '')
+
+    if not patches_text:
+        return jsonify({"success": False, "error": "No patches provided"}), 400
+
+    parsed = patch_engine.parse_patches(patches_text)
+
+    if not parsed:
+        return jsonify({
+            "success": False,
+            "error": "No patch blocks found."
+        }), 400
+
+    workspace_patches = []
+    for p in parsed:
+        hint = p["file_path_hint"]
+        if not hint:
+            return jsonify({
+                "success": False,
+                "error": "Missing file path."
+            }), 400
+
+        workspace_patches.append({
+            "file_path": hint,
+            "search": p["search"],
+            "replace": p["replace"]
+        })
+
+    res = patch_engine.apply_patches_to_files(workspace_patches, auto_commit=True)
+
+    if res["success"]:
+        indexer.index_workspace()
+        return jsonify(res)
+    else:
+        return jsonify({"success": False, "error": res["error"]}), 500
+
+
+@app.route('/api/ai/preview_patch', methods=['POST'])
+def preview_patch():
+    data = request.json or {}
+    patches_text = data.get('patches_text', '')
+
+    parsed = patch_engine.parse_patches(patches_text)
+    if not parsed:
+        return jsonify([])
+
+    previews = []
+    for p in parsed:
+        hint = p["file_path_hint"]
+        if not hint:
+            continue
+
+        fpath = os.path.join(WORKSPACE_PATH, hint)
+        original_content = ""
+        if os.path.exists(fpath):
+            with open(fpath, 'r', encoding='utf-8', errors='ignore') as f:
+                original_content = f.read()
+
+        success, new_content, err = patch_engine.apply_patch(fpath, p["search"], p["replace"])
+        previews.append({
+            "file_path": hint,
+            "search": p["search"],
+            "replace": p["replace"],
+            "original": original_content,
+            "modified": new_content if success else f"/* Error: {err} */\n{original_content}",
+            "success": success,
+            "error": err if not success else None
+        })
+    return jsonify(previews)
+
+
+# ==================== AI CODE CREATION BLOCKS (ROBUST PARSER) ====================
+
+def extract_creation_file_hint(line):
+    match = re.match(r'^\s*(?:#\s*)?file:\s*(.+?)\s*$', line, re.IGNORECASE)
+    if not match:
+        return ""
+    path = match.group(1).strip()
+    path = re.sub(r'[`\*\#\[\]\(\)]', '', path).strip()
+    return path
+
+
+def normalize_creation_code(file_path, code):
+    code = code.replace('\r\n', '\n').replace('\r', '\n')
+
+    if file_path.lower().endswith('.py'):
+        code = code.replace('Flask(name)', 'Flask(__name__)')
+        code = re.sub(r'if\s+name\s*==\s*[\'"]main[\'"]\s*:', 'if __name__ == "__main__":', code)
+        code = re.sub(r'if\s+name\s*==\s*__main__\s*:', 'if __name__ == "__main__":', code)
+        code = re.sub(r'(?m)^return\s+', '    return ', code)
+        code = re.sub(r'(?m)^app\.run\(', '    app.run(', code)
+        code = re.sub(r'(?m)^(\s*)return\s+render_template_string\(HTML\)\s*$', '    return render_template_string(HTML)', code)
+        code = re.sub(r'(?m)^(\s*)app\.run\(debug=True\)\s*$', '    app.run(debug=True)', code)
+
+    return code.strip()
+
+
+def fallback_parse_creation_blocks(text):
+    creations = []
+    pattern = re.compile(r'(?im)^\s*(?:#\s*)?file:\s*(.+?)\s*$', re.MULTILINE)
+    matches = list(pattern.finditer(text))
+
+    for idx, match in enumerate(matches):
+        file_path = extract_creation_file_hint(match.group(0))
+        if not file_path:
+            continue
+
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        block = text[start:end]
+        block = re.sub(r'^\s*#\+\+#\+\+#\s*\n?', '', block, flags=re.IGNORECASE)
+        block = re.sub(r'\n?\s*\+##\+##\+\s*$', '', block, flags=re.IGNORECASE)
+        block = re.sub(r'^\s*```\w*\s*', '', block)
+        block = re.sub(r'\s*```\s*$', '', block)
+        code = normalize_creation_code(file_path, block)
+
+        if code and len(code) > 10:
+            creations.append({
+                "file_path": file_path,
+                "code": code,
+                "language": os.path.splitext(file_path)[1].lstrip('.') or 'text'
+            })
+
+    return creations
+
+
+@app.route('/api/ai/parse_creation_blocks', methods=['POST'])
+def parse_creation_blocks():
+    data = request.json or {}
+    text = data.get('text', '')
+    if not text:
+        return jsonify([])
+
+    # Normalize line endings
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+
+    # Strip markdown code fences
+    text = re.sub(r'```\w*\n?', '', text)
+    text = re.sub(r'```', '', text)
+
+    creations = []
+
+    # State machine: scan character by character
+    i = 0
+    current_file = None
+    in_block = False
+    block_code = []
+
+    while i < len(text):
+        # Look for file hint
+        if re.match(r'^\s*(?:#\s*)?file:', text[i:], re.IGNORECASE):
+            end_of_line = text.find('\n', i)
+            if end_of_line == -1:
+                end_of_line = len(text)
+            line = text[i:end_of_line]
+            path = extract_creation_file_hint(line)
+            if not path:
+                path = re.sub(r'^\s*(?:#\s*)?file:\s*', '', line, flags=re.IGNORECASE).strip()
+            if path:
+                current_file = path
+            i = end_of_line + 1 if end_of_line < len(text) else len(text)
+            continue
+
+        # Look for start marker
+        if text[i:i+7] == '#++#++#':
+            if in_block and current_file:
+                code = normalize_creation_code(current_file, ''.join(block_code))
+                if code and len(code) > 10:
+                    creations.append({
+                        "file_path": current_file,
+                        "code": code,
+                        "language": os.path.splitext(current_file)[1].lstrip('.') or 'text'
+                    })
+            in_block = True
+            block_code = []
+            i += 7
+            continue
+
+        # Look for end marker
+        if text[i:i+7] == '+##+##+':
+            if in_block and current_file:
+                code = normalize_creation_code(current_file, ''.join(block_code))
+                if code and len(code) > 10:
+                    creations.append({
+                        "file_path": current_file,
+                        "code": code,
+                        "language": os.path.splitext(current_file)[1].lstrip('.') or 'text'
+                    })
+                in_block = False
+                block_code = []
+                current_file = None
+            i += 7
+            continue
+
+        # Inside a block, collect characters
+        if in_block:
+            if not block_code and text[i] in ('\n', '\r', ' ', '\t'):
+                i += 1
+                continue
+            block_code.append(text[i])
+        i += 1
+
+    if not creations:
+        creations = fallback_parse_creation_blocks(text)
+
+    print(f"[CreationBlocks] Found {len(creations)} creation blocks")
+    return jsonify(creations)
+
+
+@app.route('/api/ai/create_files', methods=['POST'])
+def create_files_from_blocks():
+    data = request.json or {}
+    files = data.get('files', [])
+
+    if not files:
+        return jsonify({"success": False, "error": "No files provided"}), 400
+
+    results = []
+    try:
+        for f in files:
+            file_path = f.get('file_path', '')
+            code = f.get('code', '')
+
+            if not file_path:
+                continue
+
+            abs_path = os.path.join(WORKSPACE_PATH, file_path)
+            code = normalize_creation_code(file_path, code)
+
+            patch_engine.create_checkpoint(abs_path, description=f"AI created {os.path.basename(file_path)}")
+
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+
+            with open(abs_path, 'w', encoding='utf-8') as fout:
+                fout.write(code)
+
+            results.append({
+                "file_path": file_path,
+                "status": "created"
+            })
+
+        indexer.index_workspace()
+        return jsonify({"success": True, "results": results})
+
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+# ==================== SESSION ====================
+
+@app.route('/api/ai/session/status', methods=['GET'])
+def ai_session_status():
+    global deepseek_provider
+    cfg = load_config()
+    provider = cfg.get("provider", "mock")
+    status = {
+        "provider": provider,
+        "connected": False,
+        "message": "",
+        "modes": {
+            "deepthink": cfg.get("deepthink", False),
+            "search": cfg.get("search", False),
+            "expert": cfg.get("expert", True),
+            "vision": cfg.get("vision", False)
+        }
+    }
+    if provider == "selenium" and deepseek_provider:
+        status["connected"] = deepseek_provider.bot is not None and deepseek_provider.bot.logged_in
+        status["message"] = "Connected" if status["connected"] else "Not logged in"
+        if deepseek_provider.bot:
+            status["modes"] = {
+                "deepthink": deepseek_provider.bot.deepthink_enabled,
+                "search": deepseek_provider.bot.search_enabled,
+                "expert": deepseek_provider.bot.expert_enabled,
+                "vision": deepseek_provider.bot.vision_enabled
+            }
+    return jsonify(status)
+
+
+@app.route('/api/ai/session/reset', methods=['POST'])
+def reset_ai_session():
+    global deepseek_provider
+    if deepseek_provider:
+        deepseek_provider.new_chat()
+    return jsonify({"success": True, "message": "New chat started"})
+
+
+@app.route('/api/shutdown', methods=['POST'])
+def shutdown():
+    global deepseek_provider
+    if deepseek_provider:
+        deepseek_provider.close()
+        deepseek_provider = None
+    return jsonify({"success": True, "message": "Shutting down"})
+
+
+import atexit
+
+
+@atexit.register
+def cleanup():
+    global deepseek_provider
+    if deepseek_provider:
+        deepseek_provider.close()
+        deepseek_provider = None
+
+
+# ==================== MAIN ====================
+
+if __name__ == '__main__':
+    print("""
+    ╔══════════════════════════════════════════╗
+    ║     ANTIGRAVITY AI CODE ENVIRONMENT      ║
+    ║     Server: http://localhost:5000         ║
+    ║     DeepSeek Integration: Ready          ║
+    ╚══════════════════════════════════════════╝
+    """)
+    app.run(debug=False, host='0.0.0.0', port=5000)
+
+
+=========================================
+FILE: deepseek_bot.py 
+PATH: E:\Development\ANTIGRAVITY\New folder\deepseek_bot.py 
+=========================================
+"""
+DEEPSEEK BOT – CLEAN VERSION
+- Only extracts the LAST assistant message
+- No sidebar chat history leakage
+- Crash-resistant
+- Persistent profile
+"""
+
+import time
+import sys
+import io
+import os
+import json
+import logging
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+
+logger = logging.getLogger("DeepSeekBot")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter('[DeepSeekBot] %(message)s'))
+    logger.addHandler(handler)
+
+DEFAULT_CONFIG = {
+    "profile_dir": os.path.join(os.path.dirname(os.path.abspath(__file__)), ".chrome_profile"),
+    "profile_name": "Default",
+    "headless": False,
+    "incognito": False,
+    "window_size": "1920,1080",
+    "chromedriver_path": r"C:\Users\Lenovo\.wdm\drivers\chromedriver\win64\149.0.7827.155\chromedriver-win32\chromedriver.exe",
+    "extra_args": [],
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+    "lock_handling": "error",
+    "implicit_wait": 3,
+    "page_load_timeout": 30,
+}
+
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".antigravity", "browser_config.json")
+
+
+def load_browser_config():
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+                return {**DEFAULT_CONFIG, **json.load(f)}
+        except:
+            pass
+    return DEFAULT_CONFIG.copy()
+
+
+class DeepSeekBot:
+    def __init__(self, config=None):
+        self.config = load_browser_config()
+        if config:
+            self.config.update(config)
+        self.driver = None
+        self.wait = None
+        self.logged_in = False
+        self.deepthink_enabled = False
+        self.search_enabled = False
+        self.expert_enabled = False
+        self.vision_enabled = False
+        self._profile_created = False
+        self._first_message = True
+
+    def _get_profile_path(self):
+        return os.path.join(self.config["profile_dir"], self.config["profile_name"])
+
+    def _clean_stale_files(self, profile_path):
+        for f in ["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"]:
+            fp = os.path.join(profile_path, f)
+            if os.path.exists(fp):
+                try:
+                    os.remove(fp)
+                except:
+                    pass
+
+    def _ensure_profile_directory(self):
+        pp = self._get_profile_path()
+        if not os.path.exists(pp):
+            os.makedirs(pp, exist_ok=True)
+            self._profile_created = True
+            logger.info(f"Profile created: {pp}")
+        else:
+            self._profile_created = False
+            logger.info(f"Profile reused: {pp}")
+        return pp
+
+    def _is_profile_locked(self, profile_path):
+        lock = os.path.join(profile_path, "SingletonLock")
+        if os.path.exists(lock):
+            try:
+                with open(lock, 'rb'):
+                    pass
+                return True
+            except:
+                try:
+                    os.remove(lock)
+                except:
+                    pass
+        return False
+
+    def _handle_locked_profile(self, profile_path):
+        if self.config.get("lock_handling") == "temp_profile":
+            import tempfile
+            td = os.path.join(tempfile.gettempdir(), "antigravity_chrome_temp")
+            os.makedirs(td, exist_ok=True)
+            return td
+        raise RuntimeError(f"Profile locked: {profile_path}")
+
+    def _get_chrome_options(self, profile_path):
+        opts = Options()
+        parent = os.path.dirname(profile_path)
+        name = os.path.basename(profile_path)
+        opts.add_argument(f"--user-data-dir={parent}")
+        opts.add_argument(f"--profile-directory={name}")
+        if self.config.get("headless"):
+            opts.add_argument("--headless=new")
+        opts.add_argument(f"--window-size={self.config.get('window_size', '1920,1080')}")
+        if self.config.get("incognito"):
+            opts.add_argument("--incognito")
+        opts.add_argument("--disable-blink-features=AutomationControlled")
+        opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+        opts.add_experimental_option("useAutomationExtension", False)
+        opts.add_argument("--no-sandbox")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.add_argument("--disable-gpu")
+        opts.add_argument("--disable-extensions")
+        opts.add_argument("--disable-logging")
+        opts.add_argument("--log-level=3")
+        opts.add_argument("--silent")
+        opts.add_experimental_option('excludeSwitches', ['enable-logging'])
+        for a in self.config.get("extra_args", []):
+            opts.add_argument(a)
+        return opts
+
+    def start_browser(self):
+        try:
+            pp = self._ensure_profile_directory()
+            self._clean_stale_files(pp)
+            if self._is_profile_locked(pp):
+                pp = self._handle_locked_profile(pp)
+            logger.info(f"Launching Chrome (headless={self.config.get('headless')})")
+            logger.info(f"Profile: {pp}")
+            opts = self._get_chrome_options(pp)
+            driver_path = self.config.get("chromedriver_path")
+            if not driver_path or not os.path.exists(driver_path):
+                import shutil
+                driver_path = shutil.which("chromedriver")
+                if not driver_path:
+                    raise FileNotFoundError("ChromeDriver not found")
+            service = Service(executable_path=driver_path, service_args=['--verbose', '--log-path=NUL'])
+            sys.stderr = io.StringIO()
+            self.driver = webdriver.Chrome(service=service, options=opts)
+            sys.stderr = sys.__stderr__
+            self.driver.implicitly_wait(3)
+            self.driver.set_page_load_timeout(30)
+            self.driver.execute_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+            )
+            self.wait = WebDriverWait(self.driver, 10)
+            self._check_existing_session()
+            if self.logged_in:
+                time.sleep(2)
+            logger.info(f"Browser ready (logged_in: {self.logged_in})")
+            return self.driver
+        except Exception as e:
+            logger.error(f"Launch failed: {e}")
+            raise
+
+    def _check_existing_session(self):
+        try:
+            if "chat.deepseek.com" in (self.driver.current_url or ""):
+                try:
+                    WebDriverWait(self.driver, 3).until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "textarea"))
+                    )
+                    self.logged_in = True
+                    logger.info("Existing session found")
+                except TimeoutException:
+                    pass
+        except:
+            pass
+
+    def close(self):
+        if self.driver:
+            try:
+                logger.info("Shutting down...")
+                try:
+                    self.driver.get("about:blank")
+                except:
+                    pass
+                try:
+                    handles = self.driver.window_handles
+                    for h in handles[1:]:
+                        self.driver.switch_to.window(h)
+                        self.driver.close()
+                    if handles:
+                        self.driver.switch_to.window(handles[0])
+                except:
+                    pass
+                self.driver.quit()
+                logger.info("Closed, profile flushed")
+            except Exception as e:
+                logger.warning(f"Shutdown error: {e}")
+                try:
+                    self.driver.quit()
+                except:
+                    pass
+            finally:
+                self.driver = None
+                self.logged_in = False
+                self._first_message = True
+
+    def is_alive(self):
+        try:
+            return self.driver and self.driver.current_url
+        except:
+            return False
+
+    def _sanitize_text(self, text):
+        return ''.join(c for c in text if ord(c) <= 0xFFFF)
+
+    def login(self, email, password):
+        try:
+            if self.logged_in:
+                return True
+            if "chat.deepseek.com" not in (self.driver.current_url or ""):
+                self.driver.get("https://chat.deepseek.com/")
+            try:
+                WebDriverWait(self.driver, 5).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, "textarea"))
+                )
+                self.logged_in = True
+                return True
+            except TimeoutException:
+                pass
+            self.driver.get("https://chat.deepseek.com/login")
+            email_input = self.wait.until(
+                EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, "input[type='email'], input.ds-input__input")
+                )
+            )
+            email_input.click()
+            email_input.clear()
+            email_input.send_keys(email)
+            try:
+                WebDriverWait(self.driver, 3).until(
+                    EC.element_to_be_clickable((By.XPATH, "//*[contains(text(),'Next')]"))
+                ).click()
+            except TimeoutException:
+                pass
+            pwd_input = self.wait.until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='password']"))
+            )
+            pwd_input.click()
+            pwd_input.clear()
+            pwd_input.send_keys(password)
+            pwd_input.send_keys(Keys.RETURN)
+            try:
+                WebDriverWait(self.driver, 10).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, "textarea"))
+                )
+                self.logged_in = True
+                return True
+            except TimeoutException:
+                pass
+            if "login" not in self.driver.current_url.lower():
+                self.logged_in = True
+                return True
+            return False
+        except Exception as e:
+            logger.error(f"Login error: {e}")
+            return False
+
+    def _wait_for_modes_ready(self):
+        time.sleep(1.5)
+        try:
+            WebDriverWait(self.driver, 5).until(
+                EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, "div.ds-toggle-button, div.dfb78875")
+                )
+            )
+            return True
+        except TimeoutException:
+            return False
+
+    def toggle_deepthink(self, enable=True):
+        try:
+            self._wait_for_modes_ready()
+            for btn in self.driver.find_elements(By.CSS_SELECTOR, "div.ds-toggle-button, div.f79352dc"):
+                try:
+                    if 'M7.06431' in (btn.get_attribute('innerHTML') or '') or 'DeepThink' in (btn.text or ''):
+                        is_pressed = btn.get_attribute('aria-pressed') == 'true'
+                        if enable != is_pressed:
+                            btn.click()
+                            time.sleep(0.5)
+                        self.deepthink_enabled = enable
+                        return True
+                except:
+                    continue
+            return False
+        except Exception as e:
+            logger.error(f"DeepThink toggle error: {e}")
+            return False
+
+    def toggle_search(self, enable=True):
+        try:
+            self._wait_for_modes_ready()
+            for btn in self.driver.find_elements(By.CSS_SELECTOR, "div.ds-toggle-button, div.f79352dc"):
+                try:
+                    if 'M7 0.150391' in (btn.get_attribute('innerHTML') or '') or 'Search' in (btn.text or ''):
+                        is_pressed = btn.get_attribute('aria-pressed') == 'true'
+                        if enable != is_pressed:
+                            btn.click()
+                            time.sleep(0.5)
+                        self.search_enabled = enable
+                        return True
+                except:
+                    continue
+            return False
+        except Exception as e:
+            logger.error(f"Search toggle error: {e}")
+            return False
+
+    def toggle_expert(self, enable=True):
+        try:
+            self._wait_for_modes_ready()
+            for btn in self.driver.find_elements(By.CSS_SELECTOR, "div.dfb78875"):
+                try:
+                    if 'Expert' in btn.text:
+                        parent = btn.find_element(By.XPATH, "..")
+                        is_active = 'active' in parent.get_attribute('class').lower()
+                        if enable != is_active:
+                            btn.click()
+                            time.sleep(0.5)
+                        self.expert_enabled = enable
+                        return True
+                except:
+                    continue
+            self.expert_enabled = True
+            return False
+        except Exception as e:
+            logger.error(f"Expert toggle error: {e}")
+            return False
+
+    def toggle_vision(self, enable=True):
+        try:
+            self._wait_for_modes_ready()
+            for btn in self.driver.find_elements(By.CSS_SELECTOR, "div.dfb78875"):
+                try:
+                    if 'Vision' in btn.text:
+                        parent = btn.find_element(By.XPATH, "..")
+                        is_active = 'active' in parent.get_attribute('class').lower()
+                        if enable != is_active:
+                            btn.click()
+                            time.sleep(0.5)
+                        self.vision_enabled = enable
+                        return True
+                except:
+                    continue
+            return False
+        except Exception as e:
+            logger.error(f"Vision toggle error: {e}")
+            return False
+
+    def set_modes(self, deepthink=False, search=False, expert=True, vision=False):
+        self._wait_for_modes_ready()
+        self.toggle_deepthink(deepthink)
+        if not deepthink:
+            self.toggle_search(search)
+        else:
+            self.search_enabled = False
+        self.toggle_expert(expert)
+        self.toggle_vision(vision)
+
+    def new_chat(self):
+        try:
+            for sel in [
+                "//button[contains(text(), 'New Chat')]",
+                "//div[contains(text(), 'New Chat')]",
+            ]:
+                try:
+                    btn = self.driver.find_element(By.XPATH, sel)
+                    if btn.is_displayed():
+                        btn.click()
+                        time.sleep(2)
+                        self._first_message = True
+                        self._wait_for_modes_ready()
+                        return True
+                except:
+                    continue
+            self.driver.get("https://chat.deepseek.com/")
+            time.sleep(3)
+            self._first_message = True
+            self._wait_for_modes_ready()
+            return True
+        except Exception as e:
+            logger.error(f"New chat error: {e}")
+            return False
+
+    def _type_multiline(self, element, text):
+        text = self._sanitize_text(text)
+        for i, line in enumerate(text.split('\n')):
+            if i > 0:
+                element.send_keys(Keys.SHIFT, Keys.ENTER)
+                time.sleep(0.02)
+            element.send_keys(line)
+            time.sleep(0.02)
+
+    def is_still_generating(self):
+        if not self.driver:
+            return False
+        try:
+            return self.driver.find_element(By.CSS_SELECTOR, "button[class*='stop']").is_displayed()
+        except:
+            pass
+        try:
+            return self.driver.find_element(By.CSS_SELECTOR, "[class*='generating']").is_displayed()
+        except:
+            pass
+        return False
+
+    # ================================================================
+    #  STREAM RESPONSE - ONLY EXTRACTS LAST ASSISTANT MESSAGE
+    # ================================================================
+
+    def stream_response(self, message, user_msg=None, wait_time=120):
+        try:
+            if not self.logged_in:
+                yield "Error: Not logged in"
+                yield "[DONE]"
+                return
+            if not self.is_alive():
+                yield "Error: Browser session died"
+                yield "[DONE]"
+                return
+
+            if not self._first_message:
+                if "User Request:" in message:
+                    message = message.split("User Request:", 1)[1].strip()
+            self._first_message = False
+
+            message = self._sanitize_text(message)
+            if user_msg:
+                user_msg = self._sanitize_text(user_msg)
+
+            try:
+                current_url = self.driver.current_url
+                if "deepseek.com" not in current_url or "login" in current_url:
+                    self.driver.get("https://chat.deepseek.com/")
+                    time.sleep(2)
+            except:
+                yield "Error: Browser connection lost."
+                yield "[DONE]"
+                return
+
+            try:
+                textarea = self.wait.until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, "textarea"))
+                )
+            except TimeoutException:
+                yield "Error: Chat input not found."
+                yield "[DONE]"
+                return
+            except:
+                yield "Error: Browser error."
+                yield "[DONE]"
+                return
+
+            try:
+                textarea.click()
+                time.sleep(0.2)
+                textarea.clear()
+                time.sleep(0.1)
+                self._type_multiline(textarea, message)
+                time.sleep(0.2)
+                textarea.send_keys(Keys.RETURN)
+                logger.info(f"Message sent ({len(message)} chars)")
+            except:
+                yield "Error: Failed to send message."
+                yield "[DONE]"
+                return
+
+            time.sleep(3)
+            last_text = ""
+            stable_count = 0
+            start = time.time()
+            crash_count = 0
+
+            while time.time() - start < wait_time:
+                try:
+                    # ---- GET ONLY THE LAST ASSISTANT MESSAGE ----
+                    # Look for message elements in the main chat area only
+                    all_messages = self.driver.find_elements(
+                        By.CSS_SELECTOR,
+                        "div[class*='message'], div[class*='bubble'], div.ds-markdown, div[class*='response'], div[class*='assistant']"
+                    )
+
+                    if all_messages:
+                        # Get the LAST one (most recent response)
+                        last_msg = all_messages[-1]
+
+                        # Get text from ONLY this element
+                        resp = last_msg.text.strip() if last_msg.text else ""
+
+                        # Clean artifacts
+                        resp = resp.replace("DeepThink", "") \
+                                   .replace("Search", "") \
+                                   .replace("AI-generated, for reference only", "") \
+                                   .replace("Copy", "") \
+                                   .replace("Download", "")
+
+                        if resp and len(resp) > len(last_text):
+                            chunk = resp[len(last_text):]
+                            yield chunk
+                            last_text = resp
+                            stable_count = 0
+                            crash_count = 0
+                        elif resp and resp == last_text and len(last_text) > 10:
+                            if not self.is_still_generating():
+                                stable_count += 1
+                                if stable_count >= 2:
+                                    logger.info(f"Complete ({len(last_text)} chars)")
+                                    yield "[DONE]"
+                                    return
+                            else:
+                                stable_count = 0
+                    else:
+                        # Fallback: try to find newest response in chat area
+                        try:
+                            chat_area = self.driver.find_element(
+                                By.CSS_SELECTOR,
+                                "div[class*='chat'], div[class*='conversation'], div[class*='thread'], div[class*='messages']"
+                            )
+                            children = chat_area.find_elements(By.XPATH, "./*")
+                            if children:
+                                resp = children[-1].text.strip()
+                                if resp and len(resp) > len(last_text):
+                                    chunk = resp[len(last_text):]
+                                    yield chunk
+                                    last_text = resp
+                                    stable_count = 0
+                                    crash_count = 0
+                        except:
+                            pass
+
+                except StaleElementReferenceException:
+                    time.sleep(0.3)
+                    continue
+                except:
+                    crash_count += 1
+                    if crash_count >= 3:
+                        logger.error("Browser crashed")
+                        if last_text:
+                            yield "\n\n[Browser crashed - partial response shown]"
+                        else:
+                            yield "Error: Browser crashed."
+                        yield "[DONE]"
+                        return
+                    time.sleep(1)
+                    continue
+                time.sleep(0.6)
+
+            if last_text:
+                yield "[DONE]"
+            else:
+                yield "No response received"
+                yield "[DONE]"
+        except Exception as e:
+            logger.error(f"Stream error: {e}")
+            yield f"Error: {str(e)}"
+            yield "[DONE]"
+
+=========================================
+FILE: deepseek_code_extractor.py 
+PATH: E:\Development\ANTIGRAVITY\New folder\deepseek_code_extractor.py 
+=========================================
+"""
+Extract code blocks from DeepSeek chat and save them as workspace files.
+
+This script targets DeepSeek's current code-block wrapper:
+
+    div._121d384
+      span.d813de27        language label
+      div.efa13877         rendered code content plus controls
+
+Selenium controls the browser. Files are written directly to the workspace so
+VS Code/Antigravity Explorer can show them immediately after refresh.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from selenium import webdriver
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+
+WORKSPACE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = WORKSPACE_DIR / ".antigravity" / "browser_config.json"
+
+DEFAULT_BROWSER_CONFIG = {
+    "profile_dir": str(WORKSPACE_DIR / ".chrome_profile"),
+    "profile_name": "Default",
+    "headless": False,
+    "window_size": "1920,1080",
+    "chromedriver_path": r"C:\Users\Lenovo\.wdm\drivers\chromedriver\win64\149.0.7827.155\chromedriver-win32\chromedriver.exe",
+    "extra_args": [],
+    "page_load_timeout": 30,
+}
+
+LANGUAGE_EXTENSIONS = {
+    "abap": ".abap",
+    "bash": ".sh",
+    "bat": ".bat",
+    "batch": ".bat",
+    "c": ".c",
+    "c#": ".cs",
+    "c++": ".cpp",
+    "clojure": ".clj",
+    "cmd": ".cmd",
+    "coffee": ".coffee",
+    "coffeescript": ".coffee",
+    "cpp": ".cpp",
+    "cs": ".cs",
+    "csharp": ".cs",
+    "css": ".css",
+    "dart": ".dart",
+    "dockerfile": ".dockerfile",
+    "elixir": ".ex",
+    "erl": ".erl",
+    "erlang": ".erl",
+    "go": ".go",
+    "graphql": ".graphql",
+    "groovy": ".groovy",
+    "hcl": ".tf",
+    "html": ".html",
+    "ini": ".ini",
+    "java": ".java",
+    "javascript": ".js",
+    "js": ".js",
+    "json": ".json",
+    "jsx": ".jsx",
+    "kotlin": ".kt",
+    "kt": ".kt",
+    "less": ".less",
+    "lua": ".lua",
+    "markdown": ".md",
+    "md": ".md",
+    "objective-c": ".m",
+    "perl": ".pl",
+    "php": ".php",
+    "powershell": ".ps1",
+    "ps1": ".ps1",
+    "py": ".py",
+    "python": ".py",
+    "r": ".r",
+    "rb": ".rb",
+    "ruby": ".rb",
+    "rust": ".rs",
+    "sass": ".sass",
+    "scala": ".scala",
+    "scss": ".scss",
+    "sh": ".sh",
+    "shell": ".sh",
+    "sql": ".sql",
+    "swift": ".swift",
+    "terraform": ".tf",
+    "toml": ".toml",
+    "ts": ".ts",
+    "tsx": ".tsx",
+    "typescript": ".ts",
+    "vue": ".vue",
+    "xml": ".xml",
+    "yaml": ".yaml",
+    "yml": ".yml",
+}
+
+
+@dataclass
+class CodeBlock:
+    index: int
+    language: str
+    code: str
+
+
+def load_browser_config() -> dict:
+    config = DEFAULT_BROWSER_CONFIG.copy()
+    if CONFIG_PATH.exists():
+        try:
+            config.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[warn] Could not read {CONFIG_PATH}: {exc}", file=sys.stderr)
+    return config
+
+
+def build_driver(config: dict, debugger_address: str | None = None) -> webdriver.Chrome:
+    options = Options()
+
+    if debugger_address:
+        options.add_experimental_option("debuggerAddress", debugger_address)
+    else:
+        profile_path = Path(config["profile_dir"]) / config["profile_name"]
+        profile_path.mkdir(parents=True, exist_ok=True)
+        options.add_argument(f"--user-data-dir={profile_path.parent}")
+        options.add_argument(f"--profile-directory={profile_path.name}")
+        options.add_argument(f"--window-size={config.get('window_size', '1920,1080')}")
+        options.add_argument("--disable-blink-features=AutomationControlled")
+        options.add_experimental_option("excludeSwitches", ["enable-automation", "enable-logging"])
+        options.add_experimental_option("useAutomationExtension", False)
+        if config.get("headless"):
+            options.add_argument("--headless=new")
+        for arg in config.get("extra_args", []):
+            options.add_argument(arg)
+
+    driver_path = config.get("chromedriver_path")
+    if driver_path and Path(driver_path).exists():
+        service = Service(executable_path=driver_path)
+    else:
+        service = Service()
+
+    driver = webdriver.Chrome(service=service, options=options)
+    driver.set_page_load_timeout(int(config.get("page_load_timeout", 30)))
+    return driver
+
+
+def language_to_extension(language: str) -> str:
+    key = normalize_language(language)
+    return LANGUAGE_EXTENSIONS.get(key, ".txt")
+
+
+def normalize_language(language: str) -> str:
+    return re.sub(r"\s+", " ", (language or "").strip().lower())
+
+
+def unique_path(output_dir: Path, filename: str, overwrite: bool) -> Path:
+    candidate = output_dir / filename
+    if overwrite or not candidate.exists():
+        return candidate
+
+    stem = candidate.stem
+    suffix = candidate.suffix
+    counter = 2
+    while True:
+        next_candidate = output_dir / f"{stem}_{counter}{suffix}"
+        if not next_candidate.exists():
+            return next_candidate
+        counter += 1
+
+
+def wait_for_code_blocks(
+    driver: webdriver.Chrome,
+    timeout: int,
+    stable_seconds: float,
+) -> list[CodeBlock]:
+    wait = WebDriverWait(driver, timeout)
+    wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "div._121d384")))
+
+    deadline = time.time() + timeout
+    last_signature: tuple[tuple[str, int], ...] | None = None
+    stable_since: float | None = None
+    latest: list[CodeBlock] = []
+
+    while time.time() < deadline:
+        try:
+            latest = extract_code_blocks(driver)
+            signature = tuple((block.language, len(block.code)) for block in latest)
+        except StaleElementReferenceException:
+            stable_since = None
+            time.sleep(0.25)
+            continue
+
+        if signature == last_signature and latest:
+            stable_since = stable_since or time.time()
+            if time.time() - stable_since >= stable_seconds:
+                return latest
+        else:
+            last_signature = signature
+            stable_since = time.time()
+
+        time.sleep(0.35)
+
+    return latest
+
+
+def extract_code_blocks(driver: webdriver.Chrome) -> list[CodeBlock]:
+    containers = driver.find_elements(By.CSS_SELECTOR, "div._121d384")
+    blocks: list[CodeBlock] = []
+
+    for index, container in enumerate(containers, start=1):
+        language = safe_child_text(container, "span.d813de27") or "text"
+        code = extract_code_text(driver, container)
+        blocks.append(CodeBlock(index=index, language=language, code=code))
+
+    return blocks
+
+
+def safe_child_text(element, selector: str) -> str:
+    try:
+        return element.find_element(By.CSS_SELECTOR, selector).text.strip()
+    except Exception:
+        return ""
+
+
+def extract_code_text(driver: webdriver.Chrome, container) -> str:
+    """
+    Clone the DeepSeek code-content element, remove controls from the clone, and
+    read rendered text so nested syntax-highlight spans are preserved.
+    """
+    script = """
+        const container = arguments[0];
+        const codeRoot = container.querySelector('div.efa13877');
+        if (!codeRoot) return '';
+
+        const clone = codeRoot.cloneNode(true);
+        const controlSelectors = [
+            'button',
+            '[role="button"]',
+            '[aria-label*="copy" i]',
+            '[aria-label*="download" i]',
+            '[title*="copy" i]',
+            '[title*="download" i]',
+            'svg'
+        ];
+
+        clone.querySelectorAll(controlSelectors.join(',')).forEach((node) => node.remove());
+        clone.querySelectorAll('*').forEach((node) => {
+            const text = (node.innerText || node.textContent || '').trim().toLowerCase();
+            const looksInteractive =
+                node.hasAttribute('tabindex') ||
+                typeof node.onclick === 'function' ||
+                /copy|download/i.test(node.getAttribute('class') || '');
+            if (looksInteractive && (text === 'copy' || text === 'download')) {
+                node.remove();
+            }
+        });
+
+        return (clone.innerText || clone.textContent || '')
+            .replace(/\\r\\n/g, '\\n')
+            .replace(/\\u00a0/g, ' ')
+            .replace(/[ \\t]+\\n/g, '\\n')
+            .replace(/^\\n+|\\n+$/g, '');
+    """
+    return driver.execute_script(script, container) or ""
+
+
+def save_blocks(
+    blocks: Iterable[CodeBlock],
+    output_dir: Path,
+    overwrite: bool = False,
+    include_empty: bool = True,
+) -> list[tuple[CodeBlock, Path]]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[tuple[CodeBlock, Path]] = []
+
+    for sequential_index, block in enumerate(blocks, start=1):
+        if not include_empty and not block.code.strip():
+            continue
+        extension = language_to_extension(block.language)
+        filename = f"code_{sequential_index}{extension}"
+        path = unique_path(output_dir, filename, overwrite=overwrite)
+        path.write_text(block.code, encoding="utf-8", newline="\n")
+        saved.append((block, path))
+
+    return saved
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Extract DeepSeek chat code blocks and save them as files."
+    )
+    parser.add_argument(
+        "--url",
+        default="https://chat.deepseek.com/",
+        help="DeepSeek chat URL to open before extracting.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=str(WORKSPACE_DIR / "deepseek_extracted"),
+        help="Directory where extracted code files will be saved.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=120,
+        help="Maximum seconds to wait for code blocks.",
+    )
+    parser.add_argument(
+        "--stable-seconds",
+        type=float,
+        default=1.5,
+        help="Seconds the code-block snapshot must stop changing before saving.",
+    )
+    parser.add_argument(
+        "--debugger-address",
+        help="Attach to an existing Chrome session, for example 127.0.0.1:9222.",
+    )
+    parser.add_argument(
+        "--no-navigate",
+        action="store_true",
+        help="Do not navigate; extract from the current browser tab.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite code_1.ext/code_2.ext instead of making unique names.",
+    )
+    parser.add_argument(
+        "--skip-empty",
+        action="store_true",
+        help="Do not save empty code blocks.",
+    )
+    parser.add_argument(
+        "--keep-browser-open",
+        action="store_true",
+        help="Leave the Selenium browser running after extraction.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    config = load_browser_config()
+    driver = build_driver(config, debugger_address=args.debugger_address)
+
+    try:
+        if not args.no_navigate:
+            driver.get(args.url)
+
+        print("[info] Waiting for DeepSeek code blocks...")
+        blocks = wait_for_code_blocks(
+            driver=driver,
+            timeout=args.timeout,
+            stable_seconds=args.stable_seconds,
+        )
+
+        if not blocks:
+            print("[warn] No DeepSeek code blocks found.")
+            return 1
+
+        saved = save_blocks(
+            blocks=blocks,
+            output_dir=Path(args.output_dir).resolve(),
+            overwrite=args.overwrite,
+            include_empty=not args.skip_empty,
+        )
+
+        for block, path in saved:
+            print(f"[saved] block {block.index}: {block.language or 'text'} -> {path}")
+        print(f"[done] Saved {len(saved)} file(s).")
+        return 0
+    except TimeoutException:
+        print("[error] Timed out waiting for DeepSeek code blocks.", file=sys.stderr)
+        return 2
+    finally:
+        if not args.keep_browser_open:
+            driver.quit()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+=========================================
+FILE: dump_all.bat 
+PATH: E:\Development\ANTIGRAVITY\New folder\dump_all.bat 
+=========================================
+@echo off
+setlocal enabledelayedexpansion
+
+:: Output file
+set OUTPUT=all_code_dump.txt
+
+:: Reset output file
+if exist "%OUTPUT%" del "%OUTPUT%"
+
+echo =========================================>>"%OUTPUT%"
+echo        FULL PROJECT CODE DUMP            >>"%OUTPUT%"
+echo =========================================>>"%OUTPUT%"
+echo.>>"%OUTPUT%"
+
+:: Loop through all files
+for /r %%F in (*) do (
+
+    :: Skip the output file itself
+    if /I not "%%~nxF"=="%OUTPUT%" (
+
+        :: Skip common binary formats
+        set "ext=%%~xF"
+        if /I not "!ext!"==".exe" if /I not "!ext!"==".dll" if /I not "!ext!"==".png" if /I not "!ext!"==".jpg" if /I not "!ext!"==".jpeg" if /I not "!ext!"==".gif" if /I not "!ext!"==".zip" if /I not "!ext!"==".rar" if /I not "!ext!"==".7z" if /I not "!ext!"==".mp4" if /I not "!ext!"==".mp3" (
+
+            echo =========================================>>"%OUTPUT%"
+            echo FILE: %%~nxF >>"%OUTPUT%"
+            echo PATH: %%~fF >>"%OUTPUT%"
+            echo =========================================>>"%OUTPUT%"
+            
+            type "%%F" >>"%OUTPUT%" 2>nul
+            
+            echo.>>"%OUTPUT%"
+            echo.>>"%OUTPUT%"
+        )
+    )
+)
+
+echo Done. Output saved to %OUTPUT%
+pause
+
+=========================================
+FILE: filename.ext 
+PATH: E:\Development\ANTIGRAVITY\New folder\filename.ext 
+=========================================
+code
+
+=========================================
+FILE: indexer.py 
+PATH: E:\Development\ANTIGRAVITY\New folder\indexer.py 
+=========================================
+import os
+import re
+import json
+
+class CodeIndexer:
+    def __init__(self, workspace_path):
+        self.workspace_path = os.path.abspath(workspace_path)
+        self.index_file = os.path.join(self.workspace_path, ".antigravity", "index.json")
+        self.index_data = {"files": {}, "symbols": {}, "dependencies": {}}
+        self.load_index()
+
+    def load_index(self):
+        if os.path.exists(self.index_file):
+            try:
+                with open(self.index_file, 'r', encoding='utf-8') as f:
+                    self.index_data = json.load(f)
+            except:
+                pass
+
+    def save_index(self):
+        os.makedirs(os.path.dirname(self.index_file), exist_ok=True)
+        with open(self.index_file, 'w', encoding='utf-8') as f:
+            json.dump(self.index_data, f, indent=4)
+
+    def scan_file_symbols(self, rel_path):
+        fpath = os.path.join(self.workspace_path, rel_path)
+        if not os.path.exists(fpath):
+            return [], []
+
+        symbols = []
+        imports = []
+        ext = os.path.splitext(fpath)[1].lower()
+
+        try:
+            with open(fpath, 'r', encoding='utf-8', errors='ignore') as f:
+                lines = f.readlines()
+
+            for idx, line in enumerate(lines):
+                line_num = idx + 1
+                if ext == '.py':
+                    func_match = re.match(r'^\s*def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(', line)
+                    if func_match:
+                        symbols.append({
+                            "name": func_match.group(1),
+                            "type": "function",
+                            "line": line_num
+                        })
+                    class_match = re.match(r'^\s*class\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[:\(]', line)
+                    if class_match:
+                        symbols.append({
+                            "name": class_match.group(1),
+                            "type": "class",
+                            "line": line_num
+                        })
+                    import_match1 = re.match(r'^\s*import\s+([a-zA-Z_][a-zA-Z0-9_]*\S*)', line)
+                    if import_match1:
+                        imports.append(import_match1.group(1))
+                    import_match2 = re.match(r'^\s*from\s+([a-zA-Z_][a-zA-Z0-9_]*\S*)\s+import', line)
+                    if import_match2:
+                        imports.append(import_match2.group(1))
+
+                elif ext in ['.js', '.ts']:
+                    func_match1 = re.search(r'function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(', line)
+                    if func_match1:
+                        symbols.append({
+                            "name": func_match1.group(1),
+                            "type": "function",
+                            "line": line_num
+                        })
+                    func_match2 = re.search(r'(?:const|let|var)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*\(?\s*.*?\s*\)?\s*=>', line)
+                    if func_match2:
+                        symbols.append({
+                            "name": func_match2.group(1),
+                            "type": "function",
+                            "line": line_num
+                        })
+                    class_match = re.search(r'class\s+([a-zA-Z_][a-zA-Z0-9_]*)', line)
+                    if class_match:
+                        symbols.append({
+                            "name": class_match.group(1),
+                            "type": "class",
+                            "line": line_num
+                        })
+                    import_match = re.search(r'import\s+.*?\s+from\s+[\'"]([^\'"]+)[\'"]', line)
+                    if import_match:
+                        imports.append(import_match.group(1))
+                    require_match = re.search(r'require\([\'"]([^\'"]+)[\'"]\)', line)
+                    if require_match:
+                        imports.append(require_match.group(1))
+
+        except Exception as e:
+            print(f"Error scanning {rel_path}: {e}")
+
+        return symbols, imports
+
+    def index_workspace(self):
+        """Scans the entire workspace and builds the symbols/dependency index."""
+        ignore_dirs = {'.git', '__pycache__', 'node_modules', '.antigravity', 'venv', '.gemini', 'MODEL', '.chrome_profile'}
+        ignore_exts = {'.pyc', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.zip', '.tar', '.gz', '.pkl', '.exe', '.dll'}
+
+        new_files = {}
+        for root, dirs, files in os.walk(self.workspace_path):
+            dirs[:] = [d for d in dirs if d not in ignore_dirs]
+            
+            for file in files:
+                ext = os.path.splitext(file)[1].lower()
+                if ext in ignore_exts:
+                    continue
+
+                abs_path = os.path.join(root, file)
+                rel_path = os.path.relpath(abs_path, self.workspace_path)
+                
+                try:
+                    mtime = os.path.getmtime(abs_path)
+                except (OSError, PermissionError):
+                    continue
+
+                cached = self.index_data["files"].get(rel_path)
+                if cached and cached.get("mtime") == mtime:
+                    new_files[rel_path] = cached
+                    continue
+
+                symbols, imports = self.scan_file_symbols(rel_path)
+                new_files[rel_path] = {
+                    "mtime": mtime,
+                    "symbols": symbols,
+                    "imports": imports
+                }
+
+        self.index_data["files"] = new_files
+        self.build_dependency_graph()
+        self.save_index()
+
+    def build_dependency_graph(self):
+        graph = {}
+        local_modules = {}
+        for rel_path in self.index_data["files"]:
+            base = os.path.splitext(os.path.basename(rel_path))[0]
+            local_modules[base] = rel_path
+            
+        for rel_path, info in self.index_data["files"].items():
+            deps = []
+            for imp in info.get("imports", []):
+                imp_base = imp.split('.')[-1]
+                if imp_base in local_modules:
+                    deps.append(local_modules[imp_base])
+                elif imp in local_modules:
+                    deps.append(local_modules[imp])
+            graph[rel_path] = deps
+        self.index_data["dependencies"] = graph
+
+    def search_symbols(self, query):
+        results = []
+        query_lower = query.lower()
+        for rel_path, info in self.index_data["files"].items():
+            for sym in info.get("symbols", []):
+                if query_lower in sym["name"].lower():
+                    results.append({
+                        "name": sym["name"],
+                        "type": sym["type"],
+                        "line": sym["line"],
+                        "file": rel_path
+                    })
+        return results
+
+    def find_references(self, symbol_name):
+        results = []
+        for rel_path, info in self.index_data["files"].items():
+            fpath = os.path.join(self.workspace_path, rel_path)
+            if not os.path.exists(fpath):
+                continue
+            try:
+                with open(fpath, 'r', encoding='utf-8', errors='ignore') as f:
+                    for idx, line in enumerate(f):
+                        if symbol_name in line:
+                            results.append({
+                                "file": rel_path,
+                                "line": idx + 1,
+                                "content": line.strip()
+                            })
+            except:
+                pass
+        return results
+
+=========================================
+FILE: llm_provider.py 
+PATH: E:\Development\ANTIGRAVITY\New folder\llm_provider.py 
+=========================================
+"""
+LLM PROVIDER SYSTEM
+"""
+
+import os, json, time, logging
+from deepseek_bot import DeepSeekBot
+
+logger = logging.getLogger("LLMProvider")
+
+class LLMProvider:
+    def stream_response(self, system_prompt: str, user_prompt: str, user_msg: str = ""):
+        raise NotImplementedError()
+
+class MockProvider(LLMProvider):
+    def stream_response(self, system_prompt: str, user_prompt: str, user_msg: str = ""):
+        user_lower = user_msg.lower()
+        if "hello.py" in user_lower or "greet" in user_lower:
+            text = "I'll update the greeting function.\n\n# file: hello.py\n<<<< SEARCH\ndef greet(name):\n    print(f\"Hello, {name}!\")\n====\ndef greet(name):\n    print(f\"Welcome to Antigravity, {name}!\")\n    return f\"Welcome, {name}\"\n>>>> REPLACE\n\n---\nSUMMARY: Updated greet()\nNEXT: Would you like tests?"
+        elif "test" in user_lower:
+            text = "I'll create a test file.\n\n# file: test_hello.py\n<<<< SEARCH\n\n====\nimport unittest\nfrom hello import greet\n\nclass TestGreet(unittest.TestCase):\n    def test_greet(self):\n        result = greet(\"World\")\n        self.assertIn(\"Welcome\", result)\n\nif __name__ == '__main__':\n    unittest.main()\n>>>> REPLACE\n\n---\nSUMMARY: Created test file\nNEXT: Run tests with pytest"
+        elif "create" in user_lower or "new" in user_lower:
+            text = "I'll create hello.py.\n\n# file: hello.py\n<<<< SEARCH\n\n====\ndef greet(name):\n    print(f\"Hello, {name}!\")\n    return f\"Hello, {name}\"\n\nif __name__ == '__main__':\n    greet(\"World\")\n>>>> REPLACE\n\n---\nSUMMARY: Created hello.py\nNEXT: File is ready"
+        elif "explain" in user_lower or "how" in user_lower:
+            text = "## Antigravity Features\n\n- **Read & Edit Files**: Modify any file\n- **Create New Files**: Just ask\n- **Run Commands**: Use the terminal\n- **Track Changes**: Checkpoints for undo\n\n### Patch Format\n\nWhen I suggest changes, you'll see a diff preview.\n\n---\nSUMMARY: Explained capabilities\nNEXT: Try asking me to create a file"
+        else:
+            text = "## What I Can Do\n\n- **Create files**: \"create hello.py\"\n- **Modify code**: \"update greeting\"\n- **Add features**: \"add error handling\"\n- **Explain code**: \"how does this work?\"\n\nWhat would you like?"
+        for i in range(0, len(text), 5):
+            yield text[i:i+5]; time.sleep(0.02)
+
+class DeepSeekSeleniumProvider(LLMProvider):
+    _instance = None
+
+    def __new__(cls, *args, **kwargs):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance.bot = None
+            cls._instance._initialized = False
+        return cls._instance
+
+    def __init__(self, email="", password="", headless=False):
+        if not self._initialized:
+            self.email = email
+            self.password = password
+            self.headless = headless
+            self._initialized = True
+        else:
+            if email: self.email = email
+            if password: self.password = password
+            self.headless = headless
+
+    def ensure_bot(self):
+        if not self.bot or not self.bot.logged_in:
+            if self.bot:
+                try: self.bot.close()
+                except: pass
+                self.bot = None
+
+            logger.info(f"Starting DeepSeek (headless={self.headless})...")
+            self.bot = DeepSeekBot(config={"headless": self.headless})
+            self.bot.start_browser()
+
+            if self.email and self.password:
+                success = self.bot.login(self.email, self.password)
+                if not success:
+                    self.bot.close(); self.bot = None
+                    raise Exception("Failed to log in to DeepSeek.")
+            else:
+                raise Exception("Credentials not configured.")
+
+            self.bot.set_modes(deepthink=False, search=False, expert=True, vision=False)
+            logger.info("DeepSeek ready!")
+
+    def set_modes(self, deepthink=False, search=False, expert=True, vision=False):
+        if self.bot and self.bot.logged_in:
+            self.bot.set_modes(deepthink, search, expert, vision)
+
+    def new_chat(self):
+        if self.bot and self.bot.logged_in:
+            self.bot.new_chat()
+            self.bot.set_modes(
+                deepthink=self.bot.deepthink_enabled,
+                search=self.bot.search_enabled,
+                expert=self.bot.expert_enabled,
+                vision=self.bot.vision_enabled
+            )
+
+    def stream_response(self, system_prompt: str, user_prompt: str, user_msg: str = ""):
+        self.ensure_bot()
+        combined = f"{system_prompt}\n\nUser Request:\n{user_prompt}"
+        logger.info(f"Sending ({len(combined)} chars)...")
+        try:
+            chunk_count = 0
+            for chunk in self.bot.stream_response(combined, user_msg=user_msg):
+                if chunk == "[DONE]":
+                    logger.info(f"Complete ({chunk_count} chunks)")
+                    break
+                if chunk:
+                    chunk_count += 1
+                    yield chunk
+            if chunk_count == 0:
+                yield "No response received."
+        except Exception as e:
+            logger.error(f"Stream error: {e}")
+            yield f"Error: {str(e)}"
+
+    def close(self):
+        if self.bot:
+            self.bot.close()
+            self.bot = None
+            DeepSeekSeleniumProvider._instance = None
+
+class DirectAPIProvider(LLMProvider):
+    def __init__(self, api_key="", model="gpt-4o", endpoint="https://api.openai.com/v1/chat/completions"):
+        self.api_key = api_key; self.model = model; self.endpoint = endpoint
+
+    def stream_response(self, system_prompt, user_prompt, user_msg=""):
+        import requests
+        try:
+            res = requests.post(self.endpoint, json={
+                "model": self.model,
+                "messages": [{"role":"system","content":system_prompt},{"role":"user","content":user_prompt}],
+                "stream": True
+            }, headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json"
+            }, stream=True, timeout=60)
+            if res.status_code != 200:
+                yield f"Error: {res.status_code}"; return
+            for line in res.iter_lines():
+                if line:
+                    d = line.decode('utf-8')
+                    if d.startswith("data: "):
+                        ds = d[6:]
+                        if ds.strip() == "[DONE]": break
+                        try:
+                            c = json.loads(ds).get("choices",[{}])[0].get("delta",{}).get("content","")
+                            if c: yield c
+                        except: pass
+        except Exception as e:
+            yield f"Error: {str(e)}"
+
+=========================================
+FILE: patch_engine.py 
+PATH: E:\Development\ANTIGRAVITY\New folder\patch_engine.py 
+=========================================
+import os
+import re
+import json
+import shutil
+from datetime import datetime
+
+class PatchEngine:
+    def __init__(self, workspace_path):
+        self.workspace_path = os.path.abspath(workspace_path)
+        self.checkpoints_dir = os.path.join(self.workspace_path, ".antigravity", "checkpoints")
+        os.makedirs(self.checkpoints_dir, exist_ok=True)
+        self.manifest_path = os.path.join(self.checkpoints_dir, "manifest.json")
+        self.load_manifest()
+
+    def load_manifest(self):
+        if os.path.exists(self.manifest_path):
+            try:
+                with open(self.manifest_path, 'r', encoding='utf-8') as f:
+                    self.manifest = json.load(f)
+            except:
+                self.manifest = {"checkpoints": [], "undo_stack": [], "redo_stack": []}
+        else:
+            self.manifest = {"checkpoints": [], "undo_stack": [], "redo_stack": []}
+            self.save_manifest()
+
+    def save_manifest(self):
+        with open(self.manifest_path, 'w', encoding='utf-8') as f:
+            json.dump(self.manifest, f, indent=4)
+
+    def parse_patches(self, text):
+        """
+        Parse SEARCH/REPLACE blocks from AI response.
+        Uses state-machine to avoid being confused by ==== in code examples.
+        Only recognizes blocks with explicit <<<< SEARCH and >>>> REPLACE markers.
+        """
+        patches = []
+        lines = text.split('\n')
+        i = 0
+        
+        while i < len(lines):
+            line = lines[i].strip()
+            
+            # Look for file hint
+            file_hint = ""
+            if line.startswith('# file:') or line.startswith('#file:'):
+                file_hint = line.replace('# file:', '').replace('#file:', '').strip()
+                file_hint = re.sub(r'[`\*\#\[\]\(\)]', '', file_hint).strip()
+                i += 1
+                continue
+            
+            # Look for SEARCH block start
+            if line == '<<<< SEARCH' or line.startswith('<<<< SEARCH'):
+                search_lines = []
+                i += 1
+                
+                while i < len(lines):
+                    current = lines[i]
+                    stripped = current.strip()
+                    
+                    if stripped == '====':
+                        # Found separator - collect replace lines
+                        i += 1
+                        replace_lines = []
+                        
+                        while i < len(lines):
+                            current2 = lines[i]
+                            stripped2 = current2.strip()
+                            
+                            if stripped2 == '>>>> REPLACE' or stripped2.startswith('>>>> REPLACE'):
+                                i += 1
+                                
+                                # Try to find file hint from context
+                                if not file_hint:
+                                    for k in range(max(0, i - len(search_lines) - 15), i):
+                                        if k < len(lines):
+                                            lookback = lines[k].strip()
+                                            if lookback.startswith('# file:') or lookback.startswith('#file:'):
+                                                file_hint = lookback.replace('# file:', '').replace('#file:', '').strip()
+                                                file_hint = re.sub(r'[`\*\#\[\]\(\)]', '', file_hint).strip()
+                                                break
+                                
+                                patches.append({
+                                    "file_path_hint": file_hint,
+                                    "search": '\n'.join(search_lines),
+                                    "replace": '\n'.join(replace_lines)
+                                })
+                                
+                                file_hint = ""
+                                break
+                            else:
+                                replace_lines.append(current2)
+                                i += 1
+                        break
+                    elif stripped == '>>>> REPLACE' or stripped.startswith('>>>> REPLACE'):
+                        i += 1
+                        break
+                    else:
+                        search_lines.append(current)
+                        i += 1
+                continue
+            
+            i += 1
+        
+        return patches
+
+    def apply_patch(self, file_path, search_block, replace_block):
+        """
+        Apply a single SEARCH/REPLACE patch.
+        If file doesn't exist: creates it with replace_block.
+        If file exists: tries exact match, then fuzzy line-by-line, then first/last line.
+        """
+        search_block = search_block.replace('\r\n', '\n').replace('\r', '\n')
+        replace_block = replace_block.replace('\r\n', '\n').replace('\r', '\n')
+
+        # File doesn't exist - create it
+        if not os.path.exists(file_path):
+            dir_path = os.path.dirname(file_path)
+            if dir_path:
+                os.makedirs(dir_path, exist_ok=True)
+            return True, replace_block, None
+
+        # File exists - try to match
+        try:
+            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+        except Exception as e:
+            return False, None, f"Cannot read file: {str(e)}"
+
+        content = content.replace('\r\n', '\n').replace('\r', '\n')
+
+        # Exact match
+        if search_block in content:
+            new_content = content.replace(search_block, replace_block, 1)
+            return True, new_content, None
+
+        # Line-by-line match (ignoring per-line whitespace)
+        search_lines = search_block.strip().split('\n')
+        content_lines = content.split('\n')
+        
+        for i in range(len(content_lines) - len(search_lines) + 1):
+            match_count = 0
+            for j, search_line in enumerate(search_lines):
+                if search_line.strip() == content_lines[i + j].strip():
+                    match_count += 1
+                else:
+                    break
+            if match_count == len(search_lines):
+                replace_lines = replace_block.split('\n')
+                new_lines = content_lines[:i] + replace_lines + content_lines[i + len(search_lines):]
+                return True, '\n'.join(new_lines), None
+
+        # Match first and last lines only
+        if len(search_lines) >= 2:
+            first = search_lines[0].strip()
+            last = search_lines[-1].strip()
+            for i in range(len(content_lines) - 1):
+                if content_lines[i].strip() == first:
+                    for k in range(i + 1, len(content_lines)):
+                        if content_lines[k].strip() == last and k > i:
+                            replace_lines = replace_block.split('\n')
+                            new_lines = content_lines[:i] + replace_lines + content_lines[k + 1:]
+                            return True, '\n'.join(new_lines), None
+
+        return False, None, f"Could not match SEARCH block in {os.path.basename(file_path)}"
+
+    def apply_patches_to_files(self, workspace_patches, auto_commit=True):
+        results = []
+        backups = {}
+        
+        try:
+            for p in workspace_patches:
+                fpath = os.path.join(self.workspace_path, p["file_path"])
+                if os.path.exists(fpath):
+                    try:
+                        with open(fpath, 'r', encoding='utf-8', errors='ignore') as f:
+                            backups[fpath] = f.read()
+                    except:
+                        backups[fpath] = None
+                else:
+                    backups[fpath] = None
+
+            for p in workspace_patches:
+                fpath = os.path.join(self.workspace_path, p["file_path"])
+                
+                success, new_content, err = self.apply_patch(fpath, p["search"], p["replace"])
+                if not success:
+                    raise Exception(f"Failed on '{p['file_path']}': {err}")
+
+                if auto_commit:
+                    dir_path = os.path.dirname(fpath)
+                    if dir_path:
+                        os.makedirs(dir_path, exist_ok=True)
+                    
+                    desc = "AI patch" if len(results) == 0 else "AI patch (multi-file)"
+                    self.create_checkpoint(fpath, description=desc)
+                    
+                    with open(fpath, 'w', encoding='utf-8') as f:
+                        f.write(new_content)
+                    
+                    results.append({"file_path": p["file_path"], "status": "applied"})
+                else:
+                    results.append({"file_path": p["file_path"], "status": "preview"})
+
+            return {"success": True, "results": results}
+
+        except Exception as ex:
+            for fpath, original in backups.items():
+                try:
+                    if original is not None:
+                        with open(fpath, 'w', encoding='utf-8') as f:
+                            f.write(original)
+                    elif os.path.exists(fpath):
+                        os.remove(fpath)
+                except:
+                    pass
+            return {"success": False, "error": str(ex)}
+
+    def create_checkpoint(self, file_path, description="AI Edit"):
+        rel_path = os.path.relpath(file_path, self.workspace_path)
+        backup_name = None
+        if os.path.exists(file_path):
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            safe_name = rel_path.replace(os.sep, "_")
+            backup_name = f"{timestamp}_{safe_name}"
+            shutil.copy2(file_path, os.path.join(self.checkpoints_dir, backup_name))
+        
+        checkpoint = {
+            "id": str(len(self.manifest["checkpoints"]) + 1),
+            "timestamp": datetime.now().isoformat(),
+            "rel_path": rel_path,
+            "backup_name": backup_name,
+            "description": description,
+            "exists_before": os.path.exists(file_path)
+        }
+        self.manifest["checkpoints"].append(checkpoint)
+        self.manifest["undo_stack"].append(checkpoint["id"])
+        self.manifest["redo_stack"] = []
+        self.save_manifest()
+        return checkpoint["id"]
+
+    def validate_syntax(self, file_path, content):
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext == '.py':
+            try:
+                compile(content, file_path, 'exec')
+                return True, None
+            except SyntaxError as e:
+                return False, f"SyntaxError: {e.msg} at line {e.lineno}"
+        elif ext == '.json':
+            try:
+                json.loads(content)
+                return True, None
+            except json.JSONDecodeError as e:
+                return False, f"JSONDecodeError: {e.msg} at line {e.lineno}"
+        return True, None
+
+    def undo(self):
+        if not self.manifest["undo_stack"]:
+            return False, "Nothing to undo"
+        
+        cp_id = self.manifest["undo_stack"].pop()
+        self.manifest["redo_stack"].append(cp_id)
+        
+        cp = next((c for c in self.manifest["checkpoints"] if c["id"] == cp_id), None)
+        if not cp:
+            self.save_manifest()
+            return False, "Checkpoint not found"
+
+        fpath = os.path.join(self.workspace_path, cp["rel_path"])
+        
+        if cp["backup_name"]:
+            backup_path = os.path.join(self.checkpoints_dir, cp["backup_name"])
+            if os.path.exists(backup_path):
+                os.makedirs(os.path.dirname(fpath), exist_ok=True)
+                shutil.copy2(backup_path, fpath)
+            else:
+                return False, f"Backup not found: {cp['backup_name']}"
+        else:
+            if os.path.exists(fpath):
+                os.remove(fpath)
+
+        self.save_manifest()
+        return True, f"Restored '{cp['rel_path']}'"
+
+
+=========================================
+FILE: run.bat 
+PATH: E:\Development\ANTIGRAVITY\New folder\run.bat 
+=========================================
+python backend_main.py
+
+=========================================
+FILE: gravity.html 
+PATH: E:\Development\ANTIGRAVITY\New folder\paraser\gravity.html 
+=========================================
+<!DOCTYPE html><html lang="en"> <head> <meta charset="UTF-8"> <meta name="viewport" content="width=device-width, initial-scale=1.0"> <title>Gravity Well</title> <style> body { margin:0; background:#050510; display:flex; justify-content:center; align-items:center; height:100vh; overflow:hidden; cursor:none; } canvas { border-radius:8px; } </style> </head> <body> <canvas id="c"></canvas> <script> const canvas = document.getElementById('c'); const ctx = canvas.getContext('2d');
+const G = 2.5;
+const particles = [];
+let mouse = { x: canvas.width/2, y: canvas.height/2, active: false };
+
+class Particle {
+constructor(x, y, vx, vy) {
+this.x = x; this.y = y;
+this.vx = vx || (Math.random()-0.5)4;
+this.vy = vy || (Math.random()-0.5)4;
+this.trail = [];
+this.hue = Math.random()*60 + 190;
+}
+
+applyForce(target, strength) {
+const dx = target.x - this.x;
+const dy = target.y - this.y;
+const dist = Math.sqrt(dxdx + dydy) || 1;
+const force = (G * strength) / (dist * dist + 50);
+this.vx += (dx/dist) * force;
+this.vy += (dy/dist) * force;
+this.vx *= 0.999;
+this.vy *= 0.999;
+}
+
+update() {
+this.x += this.vx;
+this.y += this.vy;
+this.trail.push({x:this.x, y:this.y});
+if (this.trail.length > 25) this.trail.shift();
+}
+
+draw() {
+for (let i=0; i<this.trail.length-1; i++) {
+const alpha = i / this.trail.length;
+ctx.beginPath();
+ctx.moveTo(this.trail[i].x, this.trail[i].y);
+ctx.lineTo(this.trail[i+1].x, this.trail[i+1].y);
+ctx.strokeStyle = hsla(${this.hue},80%,60%,${alpha*0.5});
+ctx.lineWidth = alpha2;
+ctx.stroke();
+}
+ctx.beginPath();
+ctx.arc(this.x, this.y, 3, 0, Math.PI2);
+ctx.fillStyle = hsl(${this.hue},80%,70%);
+ctx.fill();
+ctx.shadowBlur = 12;
+ctx.shadowColor = hsl(${this.hue},80%,60%);
+ctx.fill();
+ctx.shadowBlur = 0;
+}
+}
+
+canvas.addEventListener('mousemove', e => {
+mouse.x = e.clientX;
+mouse.y = e.clientY;
+mouse.active = true;
+});
+
+canvas.addEventListener('click', e => {
+for (let i=0; i<15; i++) {
+const angle = Math.random()Math.PI2;
+const speed = Math.random()3+1;
+particles.push(new Particle(e.clientX, e.clientY,
+Math.cos(angle)speed, Math.sin(angle)*speed));
+}
+});
+
+function drawCursor() {
+if (!mouse.active) return;
+ctx.beginPath();
+ctx.arc(mouse.x, mouse.y, 8, 0, Math.PI2);
+ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+ctx.lineWidth = 1.5;
+ctx.stroke();
+ctx.beginPath();
+ctx.arc(mouse.x, mouse.y, 2, 0, Math.PI2);
+ctx.fillStyle = '#fff';
+ctx.fill();
+}
+
+function loop() {
+ctx.fillStyle = 'rgba(5,5,16,0.2)';
+ctx.fillRect(0,0,canvas.width,canvas.height);
+
+for (let p of particles) {
+if (mouse.active) p.applyForce(mouse, 15);
+p.update();
+p.draw();
+
+if (p.x<-50||p.x>canvas.width+50||p.y<-50||p.y>canvas.height+50) {
+particles.splice(particles.indexOf(p),1);
+}
+}
+
+drawCursor();
+requestAnimationFrame(loop);
+}
+
+for (let i=0; i<30; i++) {
+particles.push(new Particle(
+Math.random()canvas.width,
+Math.random()canvas.height));
+}
+
+loop();
+</script>
+
+</body> </html>.
+.
+=========================================
+FILE: paraser.py 
+PATH: E:\Development\ANTIGRAVITY\New folder\paraser\paraser.py 
+=========================================
+import re, sys
+
+print("Paste the code (with #++#++# and +##+##+ markers)")
+print("Press Ctrl+D (Linux/Mac) or Ctrl+Z then Enter (Windows) when done")
+print("-" * 50)
+
+# Read input from stdin
+content = sys.stdin.read()
+
+# Extract between markers
+match = re.search(r'#\+\+\#\+\+\#(.*?)\+\#\#\+\#\#\+', content, re.DOTALL)
+if match:
+    filename = 'gravity.html'
+    with open(filename, 'w', encoding='utf-8') as f:
+        f.write(match.group(1).strip())
+    print(f'✅ {filename} created!')
+else:
+    print('❌ No content found between markers').
+.
+=========================================
+FILE: app.css 
+PATH: E:\Development\ANTIGRAVITY\New folder\static\css\app.css 
+=========================================
+:root {
+  --bg: #0d0f14;
+  --surface: #121620;
+  --surface-raised: #181d2a;
+  --surface-input: #0a0d14;
+  --border: #1f2637;
+  --border-active: #3a4765;
+  --text-primary: #f0f3f8;
+  --text-secondary: #8e9bb4;
+  --text-muted: #58667e;
+  --accent: #4f73f6;
+  --accent-glow: rgba(79,115,246,0.15);
+  --success: #10b981;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+  --radius-lg: 12px;
+  --radius-md: 8px;
+  --radius-sm: 4px;
+  --transition: all 0.2s cubic-bezier(0.4,0,0.2,1);
+}
+
+*{margin:0;padding:0;box-sizing:border-box}
+
+body{
+  font-family:var(--font-sans);
+  background:var(--bg);
+  color:var(--text-primary);
+  overflow:hidden;
+  height:100vh;
+  display:flex;
+  flex-direction:column;
+}
+
+/* HEADER */
+.app-header{height:44px;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 14px;flex-shrink:0;z-index:10}
+.app-brand{display:flex;align-items:center;gap:8px}
+.logo-symbol{width:22px;height:22px;background:linear-gradient(135deg,var(--accent),#7a9cff);border-radius:6px;display:flex;align-items:center;justify-content:center;box-shadow:0 0 10px var(--accent-glow)}
+.logo-symbol i{color:#fff;font-size:11px}
+.app-brand h1{font-size:14px;font-weight:600;letter-spacing:-0.2px}
+.app-brand h1 span{color:var(--accent)}
+.app-actions{display:flex;align-items:center;gap:10px}
+.status-badge{display:flex;align-items:center;gap:6px;background:var(--surface-raised);padding:3px 10px;border-radius:var(--radius-md);border:1px solid var(--border);font-size:11px}
+.status-dot{width:6px;height:6px;border-radius:50%;background:var(--text-muted)}
+.status-dot.online{background:var(--success)}
+.status-dot.offline{background:var(--danger)}
+.status-dot.thinking{background:var(--warning);animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{opacity:.5;transform:scale(1)}50%{opacity:1;transform:scale(1.3)}}
+
+/* BUTTONS */
+.btn{background:var(--surface-raised);border:1px solid var(--border);color:var(--text-primary);border-radius:6px;padding:5px 10px;font-size:11px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:var(--transition);font-family:var(--font-sans)}
+.btn:hover{background:var(--border);border-color:var(--border-active)}
+.btn-primary{background:var(--accent);border-color:var(--accent)}
+.btn-primary:hover{background:#6082ff;border-color:#6082ff}
+.btn-xs{padding:3px 7px;font-size:10px}
+.btn-icon{padding:4px 6px;font-size:11px;background:transparent;border:1px solid transparent;color:var(--text-secondary);cursor:pointer;border-radius:4px;transition:var(--transition)}
+.btn-icon:hover{color:var(--text-primary);border-color:var(--border)}
+
+/* LAYOUT */
+.app-body{flex:1;display:flex;flex-direction:column;overflow:hidden}
+.panel-container-top{flex:1;display:flex;overflow:hidden}
+.panel{display:flex;flex-direction:column;background:var(--surface);overflow:hidden}
+.left-panel{width:250px;min-width:150px;border-right:1px solid var(--border);flex-shrink:0}
+.center-panel{flex:1;min-width:200px;display:flex;flex-direction:column;overflow:hidden}
+.right-panel{width:380px;min-width:280px;flex-shrink:0;display:flex;flex-direction:column}
+.bottom-panel{height:220px;min-height:80px;border-top:1px solid var(--border);background:var(--surface);flex-shrink:0;display:flex;flex-direction:column}
+.panel-header{height:38px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 12px;background:var(--surface-raised);flex-shrink:0}
+.panel-header h3{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:var(--text-secondary)}
+.panel-content{flex:1;overflow-y:auto}
+
+/* FILE TREE */
+.file-search-box{padding:8px;border-bottom:1px solid var(--border)}
+.file-search-box input{width:100%;background:var(--surface-input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:6px 10px;color:var(--text-primary);font-size:12px;outline:none}
+.file-search-box input:focus{border-color:var(--accent)}
+.tree-node{display:flex;align-items:center;padding:5px 12px;font-size:12px;cursor:pointer;user-select:none;gap:6px;color:var(--text-secondary)}
+.tree-node:hover{background:var(--surface-raised);color:var(--text-primary)}
+.tree-node.active{background:var(--accent-glow);color:var(--text-primary);border-left:2px solid var(--accent)}
+.tree-indent{width:12px;display:inline-block;flex-shrink:0}
+.node-icon{width:16px;text-align:center}
+
+/* TABS */
+.tab-bar{height:35px;background:var(--surface-raised);border-bottom:1px solid var(--border);display:flex;overflow-x:auto;flex-shrink:0}
+.tab-bar::-webkit-scrollbar{height:2px}
+.tab{display:flex;align-items:center;padding:0 16px;gap:8px;font-size:12px;color:var(--text-secondary);border-right:1px solid var(--border);cursor:pointer;user-select:none;transition:var(--transition);height:100%}
+.tab:hover{background:var(--surface);color:var(--text-primary)}
+.tab.active{background:var(--surface);color:var(--text-primary);border-top:2px solid var(--accent)}
+.tab-close{font-size:10px;opacity:.6;border-radius:50%;padding:2px}
+.tab-close:hover{background:var(--border-active);opacity:1}
+
+/* EDITOR */
+.editor-container-wrapper{flex:1;display:flex;height:calc(100% - 35px)}
+.editor-pane{flex:1;height:100%;position:relative}
+.editor-pane+.editor-pane{border-left:1px solid var(--border)}
+.breadcrumbs{background:var(--surface);border-bottom:1px solid var(--border);height:24px;padding:0 12px;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);flex-shrink:0}
+.breadcrumbs i{font-size:9px}
+
+/* RESIZERS */
+.resizer-h{width:5px;cursor:col-resize;background:transparent;flex-shrink:0;position:relative;z-index:5;transition:background .2s}
+.resizer-h::after{content:'';position:absolute;inset:0;width:1px;background:var(--border);margin:0 auto}
+.resizer-h:hover,.resizer-h.active{background:rgba(79,115,246,.3)}
+.resizer-h:hover::after,.resizer-h.active::after{background:var(--accent);width:2px}
+.resizer-v{height:5px;cursor:row-resize;background:transparent;flex-shrink:0;position:relative;z-index:5;transition:background .2s}
+.resizer-v::after{content:'';position:absolute;inset:0;height:1px;background:var(--border);margin:auto 0}
+.resizer-v:hover,.resizer-v.active{background:rgba(79,115,246,.3)}
+.resizer-v:hover::after,.resizer-v.active::after{background:var(--accent);height:2px}
+
+/* REASONING */
+.reasoning-box{background:rgba(245,158,11,.05);border-left:3px solid var(--warning);padding:8px 12px;font-size:11px;color:var(--warning);border-radius:var(--radius-sm);margin:0;flex-shrink:0}
+
+/* ============================================ */
+/*  CHAT                                        */
+/* ============================================ */
+
+#chatScrollArea{flex:1;overflow-y:auto;scroll-behavior:smooth}
+.chat-thread{padding:16px;display:flex;flex-direction:column;gap:16px}
+
+.chat-message-wrapper{display:flex;gap:10px;margin-bottom:16px;animation:slideIn .3s ease-out}
+@keyframes slideIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+.user-wrapper{flex-direction:row-reverse}
+
+.chat-avatar{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;font-size:12px}
+.user-avatar{background:linear-gradient(135deg,#4f73f6,#7a9cff);color:#fff}
+.ai-avatar{background:linear-gradient(135deg,#1a1f2e,#2a3040);border:1px solid #3a4765;color:#4f73f6}
+
+.chat-bubble-enhanced{max-width:80%;padding:12px 16px;border-radius:16px;font-size:13px;line-height:1.6;word-wrap:break-word;overflow-wrap:break-word}
+.user-bubble{background:linear-gradient(135deg,rgba(79,115,246,.25),rgba(79,115,246,.1));border:1px solid rgba(79,115,246,.3);border-bottom-right-radius:4px;color:#e8ecff}
+.ai-bubble{background:#181d2a;border:1px solid #1f2637;border-bottom-left-radius:4px;color:#f0f3f8}
+
+.chat-timestamp{font-size:10px;color:#58667e;margin-top:8px;text-align:right}
+
+/* ---- Enhanced Chat Markdown Styles ---- */
+.chat-message-text {
+  color: inherit;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.chat-message-text h1,
+.chat-message-text h2,
+.chat-message-text h3,
+.chat-message-text h4,
+.chat-message-text h5,
+.chat-message-text h6 {
+  margin: 16px 0 8px 0;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #f0f3f8;
+  border-bottom: 1px solid #1f2637;
+  padding-bottom: 4px;
+}
+.chat-message-text h1 { font-size: 22px; border-bottom-width: 2px; }
+.chat-message-text h2 { font-size: 19px; }
+.chat-message-text h3 { font-size: 16px; border-bottom: none; }
+.chat-message-text h4 { font-size: 14px; border-bottom: none; color: #4f73f6; text-transform: uppercase; letter-spacing: 0.5px; }
+.chat-message-text h5 { font-size: 13px; border-bottom: none; color: #8e9bb4; }
+.chat-message-text h6 { font-size: 12px; border-bottom: none; color: #58667e; }
+
+.chat-message-text p {
+  margin: 8px 0;
+  line-height: 1.7;
+  display: block;
+}
+
+.chat-message-text strong { font-weight: 600; color: #f0f3f8; }
+.chat-message-text em { font-style: italic; color: #8e9bb4; }
+.chat-message-text del { text-decoration: line-through; color: #58667e; }
+
+.chat-message-text ul,
+.chat-message-text ol {
+  margin: 8px 0 8px 20px;
+  padding-left: 0;
+}
+.chat-message-text ul li,
+.chat-message-text ol li {
+  padding: 4px 0;
+  line-height: 1.6;
+  color: #8e9bb4;
+  display: list-item;
+}
+.chat-message-text ul li::marker {
+  color: #4f73f6;
+}
+.chat-message-text ol li::marker {
+  color: #4f73f6;
+}
+
+.chat-message-text blockquote {
+  border-left: 3px solid #4f73f6;
+  padding: 8px 16px;
+  margin: 10px 0;
+  background: rgba(79,115,246,0.05);
+  border-radius: 0 4px 4px 0;
+  color: #8e9bb4;
+  font-style: italic;
+}
+.chat-message-text blockquote p:last-child { margin-bottom: 0; }
+
+.chat-message-text hr {
+  border: none;
+  border-top: 1px solid #1f2637;
+  margin: 16px 0;
+}
+
+.chat-message-text a {
+  color: #4f73f6;
+  text-decoration: none;
+  border-bottom: 1px dashed #4f73f6;
+}
+.chat-message-text a:hover {
+  border-bottom-style: solid;
+  color: #7a9cff;
+}
+
+.chat-message-text code {
+  background: rgba(79,115,246,0.1);
+  color: #a8c0ff;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  border: 1px solid rgba(79,115,246,0.2);
+}
+
+/* Code blocks with highlight.js */
+.chat-message-text pre {
+  background: #0a0d14;
+  border: 1px solid #1f2637;
+  border-radius: 8px;
+  padding: 0;
+  margin: 12px 0;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.chat-message-text pre code {
+  display: block;
+  padding: 12px 16px;
+  background: transparent;
+  border: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  color: #d4d4d8;
+  overflow-x: auto;
+  white-space: pre;
+}
+.chat-message-text pre code.hljs {
+  background: transparent;
+  padding: 12px 16px;
+}
+
+/* Table styling */
+.chat-message-text table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 12px 0;
+  font-size: 12px;
+}
+.chat-message-text table th,
+.chat-message-text table td {
+  border: 1px solid #1f2637;
+  padding: 6px 10px;
+  text-align: left;
+}
+.chat-message-text table th {
+  background: #121620;
+  font-weight: 600;
+  color: #f0f3f8;
+}
+.chat-message-text table tr:nth-child(even) {
+  background: rgba(255,255,255,0.02);
+}
+
+/* File path badges inside chat */
+.chat-message-text .file-path-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(79,115,246,0.1);
+  color: #4f73f6;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  border: 1px solid rgba(79,115,246,0.2);
+}
+
+/* Chat actions */
+.chat-actions-row{display:flex;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid #1f2637}
+.chat-action-btn{padding:3px 10px!important;font-size:11px!important;background:#0a0d14!important;border:1px solid #1f2637!important;color:#8e9bb4!important;border-radius:4px!important}
+.chat-action-btn:hover{color:#f0f3f8!important;border-color:#3a4765!important}
+
+/* Thinking */
+.thinking-indicator{display:flex;gap:4px;padding:8px 0}
+.thinking-dot{width:8px;height:8px;background:#58667e;border-radius:50%;animation:thinkingBounce 1.4s infinite ease-in-out both}
+.thinking-dot:nth-child(1){animation-delay:-0.32s}
+.thinking-dot:nth-child(2){animation-delay:-0.16s}
+.thinking-dot:nth-child(3){animation-delay:0s}
+@keyframes thinkingBounce{0%,80%,100%{transform:scale(.6);opacity:.4}40%{transform:scale(1);opacity:1}}
+
+/* System messages */
+.system-message{text-align:center;padding:8px 16px;margin:8px 0;border-radius:8px;font-size:12px;animation:fadeIn .3s ease-out}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.success-message{background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.3);color:#10b981}
+.error-message{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);color:#ef4444}
+.info-message{background:rgba(79,115,246,.1);border:1px solid rgba(79,115,246,.3);color:#4f73f6}
+.system-message .btn{margin-left:8px;font-size:10px;padding:2px 8px}
+.chat-error{color:#ef4444;padding:8px 0;font-size:13px}
+
+/* Chat input */
+.chat-input-wrapper{padding:12px;border-top:1px solid #1f2637;background:#181d2a;display:flex;flex-direction:column;gap:8px;flex-shrink:0}
+.chat-input-wrapper textarea{width:100%;background:#0a0d14;border:1px solid #1f2637;border-radius:8px;padding:10px 14px;color:#f0f3f8;font-size:13px;font-family:var(--font-sans);resize:none;height:60px;min-height:60px;max-height:200px;outline:none;transition:border-color .2s;line-height:1.5}
+.chat-input-wrapper textarea:focus{border-color:#4f73f6;box-shadow:0 0 0 2px rgba(79,115,246,.1)}
+.chat-input-wrapper textarea::placeholder{color:#58667e}
+.chat-input-row{display:flex;justify-content:space-between;align-items:center}
+.chat-input-hint{font-size:10px;color:#58667e;display:flex;gap:12px;align-items:center}
+.chat-input-hint kbd{background:#0a0d14;border:1px solid #1f2637;border-radius:3px;padding:1px 5px;font-family:var(--font-mono);font-size:10px}
+
+/* Patch preview */
+#patchPreviewContainer{background:#121620;border-top:1px solid #3a4765;flex-shrink:0}
+.diff-preview-box{border:none;border-radius:0;background:transparent}
+.diff-preview-header{padding:8px 12px;background:rgba(79,115,246,.05);border-bottom:1px solid #1f2637;display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:600}
+.diff-preview-header span{color:#4f73f6}
+.creation-preview-tabs{display:flex;gap:6px;align-items:center;padding:8px 12px;border-bottom:1px solid #1f2637;background:#0a0d14;overflow-x:auto}
+.creation-preview-tabs::-webkit-scrollbar{height:2px}
+.creation-preview-tab{flex-shrink:0;border:1px solid var(--border);background:var(--surface-raised);color:var(--text-secondary);border-radius:999px;padding:4px 8px;font-size:10px;cursor:pointer;transition:var(--transition);font-family:var(--font-sans)}
+.creation-preview-tab:hover{color:var(--text-primary);border-color:var(--border-active)}
+.creation-preview-tab.active{color:var(--text-primary);border-color:var(--accent);background:rgba(79,115,246,.14)}
+.diff-preview-body{height:200px;padding:12px;background:#0a0d14;font-family:var(--font-mono);font-size:11px;line-height:1.6;color:#f0f3f8;overflow-y:auto}
+.diff-added{background:rgba(16,185,129,.15);color:#a7f3d0}
+.diff-removed{background:rgba(239,68,68,.15);color:#fca5a5}
+.generated-file-preview{display:flex;flex-direction:column;gap:8px}
+.generated-file-preview-header{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;color:var(--text-secondary)}
+.generated-file-preview-header .generated-file-name{display:inline-flex;align-items:center;gap:6px;color:var(--text-primary);font-weight:600}
+.generated-file-code{margin:0;padding:12px;background:#0a0d14;border:1px solid #1f2637;border-radius:8px;color:#d4d4d8;font-family:var(--font-mono);font-size:11px;line-height:1.6;overflow:auto;white-space:pre;max-height:165px}
+
+/* Checkpoint */
+#checkpointSection{padding:8px 12px;border-top:1px solid #1f2637;background:#181d2a;flex-shrink:0}
+#checkpointSection .btn{padding:2px 6px;font-size:10px}
+#latestCheckpointLabel{font-size:10px;color:#58667e}
+
+/* Bottom panel */
+.bottom-tabs{height:30px;background:var(--surface-raised);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 12px;flex-shrink:0}
+.bottom-tab{height:100%;display:flex;align-items:center;padding:0 12px;font-size:11px;font-weight:600;text-transform:uppercase;color:var(--text-secondary);cursor:pointer;border-bottom:2px solid transparent}
+.bottom-tab.active{color:var(--accent);border-bottom-color:var(--accent)}
+.bottom-tab-content{flex:1;background:var(--surface-input);padding:8px 12px;font-family:var(--font-mono);font-size:12px;color:var(--text-primary);overflow-y:auto}
+#tabContent-terminal{display:flex;flex-direction:column}
+#tabContent-terminal>div:first-child{flex:1;overflow-y:auto;padding-bottom:8px}
+#terminalInput{flex:1;background:transparent;border:none;outline:none;color:#fff;font-family:var(--font-mono);font-size:12px}
+
+/* Overlay/Modal */
+.overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);backdrop-filter:blur(4px);z-index:100;align-items:flex-start;justify-content:center;padding-top:15vh}
+.overlay.active{display:flex}
+.modal-box{width:90%;max-width:520px;background:var(--surface);border:1px solid var(--border-active);border-radius:var(--radius-lg);box-shadow:0 10px 30px rgba(0,0,0,.5);overflow:hidden}
+.modal-input{width:100%;background:var(--surface-input);border:none;border-bottom:1px solid var(--border);padding:12px 16px;font-size:14px;color:var(--text-primary);outline:none}
+.modal-list{max-height:250px;overflow-y:auto}
+.modal-item{padding:10px 16px;font-size:12px;color:var(--text-secondary);cursor:pointer;display:flex;justify-content:space-between}
+.modal-item:hover,.modal-item.selected{background:var(--border);color:var(--text-primary)}
+
+/* Settings */
+#settingProvider,#settingEmail,#settingPassword,#settingApiEndpoint,#settingApiKey,#settingApiModel{width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);font-size:12px;outline:none}
+
+/* Mode toggles */
+.mode-toggle-row{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border)}
+.mode-toggle-row:last-child{border-bottom:none}
+.mode-toggle-icon{width:22px;height:22px;display:flex;align-items:center;justify-content:center;color:var(--text-secondary);flex-shrink:0}
+.mode-toggle-icon svg{width:16px;height:16px}
+.mode-toggle-label{flex:1;font-size:12px;color:var(--text-primary);font-weight:500}
+.toggle-switch{position:relative;display:inline-block;width:38px;height:20px;flex-shrink:0}
+.toggle-switch input{opacity:0;width:0;height:0}
+.toggle-slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background:var(--surface-input);border:1px solid var(--border);border-radius:20px;transition:all .2s ease}
+.toggle-slider::before{position:absolute;content:"";height:14px;width:14px;left:2px;bottom:2px;background:var(--text-muted);border-radius:50%;transition:all .2s ease}
+.toggle-switch input:checked+.toggle-slider{background:rgba(79,115,246,.2);border-color:var(--accent)}
+.toggle-switch input:checked+.toggle-slider::before{transform:translateX(18px);background:var(--accent)}
+.toggle-switch input:disabled+.toggle-slider{opacity:.4;cursor:not-allowed}
+
+/* Scrollbars */
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:var(--surface-input)}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:var(--radius-sm)}
+::-webkit-scrollbar-thumb:hover{background:var(--border-active)}
+.
+.
+=========================================
+FILE: app.js 
+PATH: E:\Development\ANTIGRAVITY\New folder\static\js\app.js 
+=========================================
+// Global variables
+let activeEditor = null;
+let activeSplitEditor = null;
+let openTabs = [];
+let activeTabPath = null;
+let isSplitActive = false;
+let fileIndex = [];
+let latestPatchesText = "";
+window._creationBlocks = [];
+window._activeCreationPreviewIndex = 0;
+
+// Monaco configuration
+require.config({ paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.39.0/min/vs' } });
+
+require(['vs/editor/editor.main'], function () {
+  activeEditor = monaco.editor.create(document.getElementById('monacoEditorPane'), {
+    value: '// Select a file from the explorer or create a new one\n',
+    language: 'javascript',
+    theme: 'vs-dark',
+    automaticLayout: true,
+    fontSize: 13,
+    minimap: { enabled: true },
+    scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
+    stickyScroll: { enabled: true }
+  });
+
+  let saveTimeout;
+  activeEditor.onDidChangeModelContent(() => {
+    if (activeTabPath) {
+      const tab = openTabs.find(t => t.path === activeTabPath);
+      if (tab) {
+        tab.content = activeEditor.getValue();
+        clearTimeout(saveTimeout);
+        saveTimeout = setTimeout(() => { saveFile(activeTabPath, tab.content); }, 1500);
+      }
+    }
+  });
+
+  loadAIConfig();
+  refreshFileTree();
+  refreshCheckpoints();
+  setupResizers();
+  setupKeyboardShortcuts();
+});
+
+// ==================== RESIZERS ====================
+function setupResizers() {
+  const leftPanel = document.getElementById('leftPanel');
+  const rightPanel = document.getElementById('rightPanel');
+  const bottomPanel = document.getElementById('bottomPanel');
+  const resizerL = document.getElementById('resizerL');
+  const resizerR = document.getElementById('resizerR');
+  const resizerB = document.getElementById('resizerB');
+
+  resizerL.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    document.addEventListener('mousemove', dragL);
+    document.addEventListener('mouseup', () => document.removeEventListener('mousemove', dragL));
+  });
+  function dragL(e) { if (e.clientX > 100 && e.clientX < 450) leftPanel.style.width = e.clientX + 'px'; }
+
+  resizerR.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    document.addEventListener('mousemove', dragR);
+    document.addEventListener('mouseup', () => document.removeEventListener('mousemove', dragR));
+  });
+  function dragR(e) { const w = window.innerWidth - e.clientX; if (w > 200 && w < 600) rightPanel.style.width = w + 'px'; }
+
+  resizerB.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    document.addEventListener('mousemove', dragB);
+    document.addEventListener('mouseup', () => document.removeEventListener('mousemove', dragB));
+  });
+  function dragB(e) { const h = window.innerHeight - e.clientY; if (h > 80 && h < 500) bottomPanel.style.height = h + 'px'; }
+}
+
+// ==================== FILE TREE ====================
+async function refreshFileTree() {
+  try {
+    const res = await fetch('/api/files/tree');
+    const tree = await res.json();
+    const gitRes = await fetch('/api/git/status');
+    const gitStatus = await gitRes.json();
+    const gitMap = {};
+    gitStatus.forEach(s => { gitMap[s.path] = s.status; });
+
+    fileIndex = [];
+    const container = document.getElementById('fileTreeContainer');
+    container.innerHTML = '';
+    renderTreeNodes(tree, container, 0, gitMap);
+  } catch (err) { logToConsole("Error loading file tree: " + err, "error"); }
+}
+
+function renderTreeNodes(nodes, container, depth, gitMap) {
+  nodes.forEach(node => {
+    if (node.type === 'file') fileIndex.push(node.path);
+    const div = document.createElement('div');
+    div.className = 'tree-node';
+    if (node.path === activeTabPath) div.classList.add('active');
+
+    const indent = document.createElement('span');
+    indent.className = 'tree-indent';
+    indent.style.width = (depth * 14) + 'px';
+    div.appendChild(indent);
+
+    const icon = document.createElement('span');
+    icon.className = 'node-icon';
+    icon.innerHTML = node.type === 'dir' ? '<i class="fa-solid fa-folder" style="color:#ecc94b;"></i>' : getFileIcon(node.name);
+    div.appendChild(icon);
+
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = node.name;
+
+    const gitState = gitMap[node.path];
+    if (gitState) {
+      const gitBadge = document.createElement('span');
+      gitBadge.style.cssText = 'font-size:9px;margin-left:6px;padding:1px 4px;border-radius:3px;';
+      if (gitState.includes('M')) { gitBadge.style.background = 'rgba(245,158,11,0.2)'; gitBadge.style.color = '#f59e0b'; gitBadge.textContent = 'M'; }
+      else if (gitState.includes('?')) { gitBadge.style.background = 'rgba(16,185,129,0.2)'; gitBadge.style.color = '#10b981'; gitBadge.textContent = 'U'; }
+      nameSpan.appendChild(gitBadge);
+    }
+    div.appendChild(nameSpan);
+    div.onclick = () => { if (node.type === 'file') openFile(node.path); };
+    container.appendChild(div);
+  });
+}
+
+function getFileIcon(filename) {
+  const ext = filename.split('.').pop().toLowerCase();
+  const icons = {
+    py: '<i class="fa-brands fa-python" style="color:#38bdf8;"></i>',
+    js: '<i class="fa-brands fa-js" style="color:#facc15;"></i>',
+    ts: '<i class="fa-brands fa-square-js" style="color:#60a5fa;"></i>',
+    html: '<i class="fa-solid fa-code" style="color:#f97316;"></i>',
+    css: '<i class="fa-solid fa-wand-magic-sparkles" style="color:#ec4899;"></i>',
+    json: '<i class="fa-solid fa-cube" style="color:#a78bfa;"></i>',
+    md: '<i class="fa-solid fa-file-lines" style="color:#94a3b8;"></i>'
+  };
+  return icons[ext] || '<i class="fa-solid fa-file" style="color:#94a3b8;"></i>';
+}
+
+// ==================== FILE OPERATIONS ====================
+async function openFile(relPath) {
+  let tab = openTabs.find(t => t.path === relPath);
+  if (!tab) {
+    try {
+      const res = await fetch('/api/files/read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: relPath }) });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      tab = { path: relPath, name: relPath.split('/').pop(), content: data.content, originalContent: data.content };
+      openTabs.push(tab);
+    } catch (err) { logToConsole("Failed to open file: " + err, "error"); return; }
+  }
+  activeTabPath = relPath;
+  updateEditorTabs();
+  const ext = relPath.split('.').pop();
+  const langMap = { py: 'python', html: 'html', css: 'css', json: 'json' };
+  const lang = langMap[ext] || 'javascript';
+  const model = monaco.editor.createModel(tab.content, undefined, monaco.Uri.file(relPath));
+  activeEditor.setModel(model);
+  document.getElementById('editorBreadcrumbs').innerHTML = `<span>workspace</span> <i class="fa-solid fa-chevron-right"></i> <span>${relPath.replace(/\//g, ' > ')}</span>`;
+  document.querySelectorAll('.tree-node').forEach(el => { el.classList.remove('active'); if (el.textContent.includes(tab.name)) el.classList.add('active'); });
+}
+
+async function saveFile(relPath, content) {
+  try {
+    await fetch('/api/files/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: relPath, content }) });
+    refreshFileTree();
+  } catch (err) { logToConsole("Save error: " + err, "error"); }
+}
+
+function updateEditorTabs() {
+  const container = document.getElementById('editorTabs');
+  container.innerHTML = '';
+  openTabs.forEach(tab => {
+    const div = document.createElement('div');
+    div.className = 'tab';
+    if (tab.path === activeTabPath) div.classList.add('active');
+    div.innerHTML = `<span>${tab.name}</span><span class="tab-close" onclick="closeTab('${tab.path}', event)"><i class="fa-solid fa-xmark"></i></span>`;
+    div.onclick = () => openFile(tab.path);
+    container.appendChild(div);
+  });
+}
+
+function closeTab(relPath, e) {
+  if (e) e.stopPropagation();
+  openTabs = openTabs.filter(t => t.path !== relPath);
+  if (activeTabPath === relPath) {
+    if (openTabs.length > 0) openFile(openTabs[0].path);
+    else { activeTabPath = null; activeEditor.setValue('// Select a file from the explorer\n'); document.getElementById('editorBreadcrumbs').innerHTML = '<span>workspace</span> <i class="fa-solid fa-chevron-right"></i> <span>no file open</span>'; }
+  }
+  updateEditorTabs();
+}
+
+function createNewFilePrompt() {
+  const name = prompt("Enter path for new file or folder (e.g. hello.py or src/utils/):");
+  if (!name) return;
+  fetch('/api/files/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: name, is_dir: name.endsWith('/') }) })
+    .then(r => r.json()).then(d => { if (d.success) { refreshFileTree(); if (!name.endsWith('/')) openFile(name); } else alert("Error: " + d.error); });
+}
+
+// ==================== TERMINAL ====================
+async function handleTerminalCommand(e) {
+  if (e.key === 'Enter') {
+    const input = document.getElementById('terminalInput');
+    const cmd = input.value.trim();
+    if (!cmd) return;
+    input.value = '';
+    const out = document.getElementById('terminalConsole');
+    out.innerHTML += `<span style="color:var(--accent);font-weight:bold;">$ ${escapeHtml(cmd)}</span><br>`;
+    out.scrollTop = out.scrollHeight;
+    try {
+      const res = await fetch('/api/terminal/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: cmd }) });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value);
+        const lines = buffer.split('\n\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            try {
+              const d = JSON.parse(line.substring(6));
+              if (d.event === 'output') out.innerHTML += escapeHtml(d.text).replace(/\n/g, '<br>');
+              else if (d.event === 'end') out.innerHTML += `<span style="color:var(--success);">Finished (code ${d.code})</span><br>`;
+              else if (d.event === 'error') out.innerHTML += `<span style="color:var(--danger);">Error: ${escapeHtml(d.text)}</span><br>`;
+              out.scrollTop = out.scrollHeight;
+            } catch(e) {}
+          }
+        }
+      }
+    } catch (err) { out.innerHTML += `<span style="color:var(--danger);">Failed: ${escapeHtml(err)}</span><br>`; }
+  }
+}
+
+// ==================== MARKDOWN RENDERER ====================
+function renderMarkdownToHTML(text) {
+  if (!text) return '';
+  let html = escapeHtml(text);
+
+  html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, function(match, lang, code) {
+    return '<div class="code-block-wrapper"><div class="code-block-header"><span class="code-lang-badge">' + (lang || 'code') + '</span><button class="code-copy-btn" onclick="copyCodeBlock(this)"><i class="fa-solid fa-copy"></i></button></div><pre class="code-block"><code>' + code.trim() + '</code></pre></div>';
+  });
+
+  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
+
+  let lines = html.split('\n');
+  let inCodeBlock = false;
+  let inList = false;
+  let listType = '';
+  let result = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+
+    if (line.includes('<div class="code-block-wrapper">')) { inCodeBlock = true; result.push(line); continue; }
+    if (line.includes('</div>') && inCodeBlock) { inCodeBlock = false; result.push(line); continue; }
+    if (inCodeBlock) { result.push(line); continue; }
+
+    if (line.trim() === '#++#++#' || line.trim() === '+##+##+') continue;
+
+    if (/^### (.+)$/.test(line)) { if (inList) { result.push(listType === 'ul' ? '</ul>' : '</ol>'); inList = false; } result.push('<h4>' + line.replace(/^### (.+)$/, '$1') + '</h4>'); continue; }
+    if (/^## (.+)$/.test(line)) { if (inList) { result.push(listType === 'ul' ? '</ul>' : '</ol>'); inList = false; } result.push('<h3>' + line.replace(/^## (.+)$/, '$1') + '</h3>'); continue; }
+    if (/^# (.+)$/.test(line)) { if (inList) { result.push(listType === 'ul' ? '</ul>' : '</ol>'); inList = false; } result.push('<h2>' + line.replace(/^# (.+)$/, '$1') + '</h2>'); continue; }
+
+    if (/^---$/.test(line.trim())) { if (inList) { result.push(listType === 'ul' ? '</ul>' : '</ol>'); inList = false; } result.push('<hr>'); continue; }
+
+    if (/^[\-\*]\s+(.+)$/.test(line)) {
+      if (!inList || listType !== 'ul') { if (inList) result.push(listType === 'ul' ? '</ul>' : '</ol>'); result.push('<ul>'); inList = true; listType = 'ul'; }
+      result.push('<li>' + line.replace(/^[\-\*]\s+(.+)$/, '$1') + '</li>'); continue;
+    }
+    if (/^\d+\.\s+(.+)$/.test(line)) {
+      if (!inList || listType !== 'ol') { if (inList) result.push(listType === 'ul' ? '</ul>' : '</ol>'); result.push('<ol>'); inList = true; listType = 'ol'; }
+      result.push('<li>' + line.replace(/^\d+\.\s+(.+)$/, '$1') + '</li>'); continue;
+    }
+
+    if (inList) { result.push(listType === 'ul' ? '</ul>' : '</ol>'); inList = false; listType = ''; }
+
+    if (/^&gt;\s?(.+)$/.test(line)) { result.push('<blockquote>' + line.replace(/^&gt;\s?(.+)$/, '$1') + '</blockquote>'); continue; }
+
+    line = line.replace(/(?:# file:\s*)([\w\/\.\-]+\.\w+)/g, '<span class="file-path-badge"><i class="fa-solid fa-file-code"></i> $1</span>');
+    line = line.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>');
+
+    if (line.trim() === '') { result.push('<br>'); continue; }
+    result.push('<p>' + line + '</p>');
+  }
+
+  if (inList) { result.push(listType === 'ul' ? '</ul>' : '</ol>'); }
+
+  html = result.join('\n');
+  html = html.replace(/<p>\s*<\/p>/g, '').replace(/<p><br><\/p>/g, '<br>');
+  return html;
+}
+
+function copyCodeBlock(button) {
+  const code = button.closest('.code-block-wrapper').querySelector('code').textContent;
+  navigator.clipboard.writeText(code).then(() => { button.innerHTML = '<i class="fa-solid fa-check"></i>'; setTimeout(() => { button.innerHTML = '<i class="fa-solid fa-copy"></i>'; }, 2000); });
+}
+
+// ==================== AI CHAT ====================
+async function sendAIChatMessage() {
+  const input = document.getElementById('aiMessageInput');
+  const message = input.value.trim();
+  if (!message) return;
+  input.value = '';
+  input.style.height = '60px';
+
+  const thread = document.getElementById('chatThread');
+  thread.innerHTML += `<div class="chat-message-wrapper user-wrapper"><div class="chat-avatar user-avatar"><i class="fa-solid fa-user"></i></div><div class="chat-bubble-enhanced user-bubble"><div class="chat-message-text"><p>${escapeHtml(message)}</p></div><div class="chat-timestamp">${getCurrentTime()}</div></div></div>`;
+
+  const aiMsgId = 'ai-' + Date.now();
+  thread.innerHTML += `<div class="chat-message-wrapper ai-wrapper" id="${aiMsgId}"><div class="chat-avatar ai-avatar"><i class="fa-solid fa-robot"></i></div><div class="chat-bubble-enhanced ai-bubble"><div class="thinking-indicator"><span class="thinking-dot"></span><span class="thinking-dot"></span><span class="thinking-dot"></span></div></div></div>`;
+
+  const scrollArea = document.getElementById('chatScrollArea');
+  scrollArea.scrollTop = scrollArea.scrollHeight;
+  document.getElementById('statusDot').className = 'status-dot thinking';
+  document.getElementById('statusText').textContent = 'Generating...';
+
+  try {
+    const res = await fetch('/api/ai/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, active_file: activeTabPath || '' }) });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let rawMarkdown = "";
+    let buffer = "";
+
+    const aiBubble = document.getElementById(aiMsgId).querySelector('.ai-bubble');
+    aiBubble.innerHTML = '<div class="chat-message-text"></div>';
+    const contentDiv = aiBubble.querySelector('.chat-message-text');
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value);
+      const lines = buffer.split('\n\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          try {
+            const data = JSON.parse(line.substring(6));
+            if (data.error) contentDiv.innerHTML += `<span class="chat-error">${escapeHtml(data.error)}</span>`;
+            else if (data.text) { rawMarkdown += data.text; contentDiv.innerHTML = renderMarkdownToHTML(rawMarkdown); }
+            scrollArea.scrollTop = scrollArea.scrollHeight;
+          } catch(e) {}
+        }
+      }
+    }
+
+    aiBubble.innerHTML += `<div class="chat-timestamp">${getCurrentTime()}</div>`;
+    latestPatchesText = rawMarkdown;
+
+    console.log("RAW MARKDOWN:", rawMarkdown);
+    console.log("Has start marker:", rawMarkdown.includes('#++#++#'));
+    console.log("Has end marker:", rawMarkdown.includes('+##+##+'));
+
+    // CHECK FOR CREATION BLOCKS FIRST
+    const localCreationBlocks = parseCreationBlocksLocally(rawMarkdown);
+    const creationBlocks = localCreationBlocks.length > 0 ? localCreationBlocks : await checkCreationBlocks(rawMarkdown);
+    console.log("Creation blocks:", creationBlocks);
+
+    if (creationBlocks && creationBlocks.length > 0) {
+      showCreationPreview(creationBlocks);
+    }
+    // THEN CHECK FOR PATCHES
+    else if (rawMarkdown.includes("<<<< SEARCH") && rawMarkdown.includes(">>>> REPLACE")) {
+      previewProposedPatches(rawMarkdown);
+    }
+    // SHOW ERROR IF USER ASKED TO CREATE BUT NO BLOCKS FOUND
+    else if (message.toLowerCase().includes('create') ||
+             message.toLowerCase().includes('new file') ||
+             message.toLowerCase().includes('make')) {
+      thread.innerHTML += `
+        <div class="system-message error-message">
+          <i class="fa-solid fa-circle-xmark"></i>
+          <strong>File creation failed!</strong> The AI didn't include valid creation markers.<br>
+          <span style="font-size:10px;">Required: <code># file: filename</code>, <code>#++#++#</code>, <code>+##+##+</code></span>
+        </div>`;
+    }
+
+    addChatActions(document.getElementById(aiMsgId), rawMarkdown);
+
+  } catch (err) {
+    document.getElementById(aiMsgId).querySelector('.ai-bubble').innerHTML = `<div class="chat-error">Failed: ${escapeHtml(err.message)}</div><div class="chat-timestamp">${getCurrentTime()}</div>`;
+  } finally {
+    document.getElementById('statusDot').className = 'status-dot online';
+    document.getElementById('statusText').textContent = 'Ready';
+    refreshCheckpoints();
+  }
+}
+
+function addChatActions(wrapper, fullText) {
+  const bubble = wrapper.querySelector('.ai-bubble');
+  const div = document.createElement('div');
+  div.className = 'chat-actions-row';
+
+  const copyBtn = document.createElement('button');
+  copyBtn.className = 'btn chat-action-btn';
+  copyBtn.innerHTML = '<i class="fa-solid fa-copy"></i> Copy';
+  copyBtn.onclick = () => {
+    navigator.clipboard.writeText(fullText).then(() => {
+      copyBtn.innerHTML = '<i class="fa-solid fa-check"></i> Copied!';
+      setTimeout(() => { copyBtn.innerHTML = '<i class="fa-solid fa-copy"></i> Copy'; }, 2000);
+    });
+  };
+  div.appendChild(copyBtn);
+  bubble.appendChild(div);
+}
+
+function handleChatKeydown(event) {
+  if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendAIChatMessage(); }
+  setTimeout(() => { const ta = document.getElementById('aiMessageInput'); ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 200) + 'px'; }, 0);
+}
+
+async function startNewChat() {
+  await fetch('/api/ai/session/reset', { method: 'POST' });
+  document.getElementById('chatThread').innerHTML = '<div class="system-message info-message"><i class="fa-solid fa-circle-info"></i> New chat session started.</div>';
+  document.getElementById('patchPreviewContainer').style.display = 'none';
+  const creationTabs = document.getElementById('creationPreviewTabs');
+  if (creationTabs) {
+    creationTabs.innerHTML = '';
+    creationTabs.style.display = 'none';
+  }
+  window._creationBlocks = [];
+  window._activeCreationPreviewIndex = 0;
+  logToConsole("New chat started", "info");
+}
+
+// ==================== CREATION BLOCKS ====================
+
+async function checkCreationBlocks(text) {
+  try {
+    const res = await fetch('/api/ai/parse_creation_blocks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text })
+    });
+    if (!res.ok) {
+      console.error("Parse creation blocks failed:", res.status);
+      return parseCreationBlocksLocally(text);
+    }
+    const data = await res.json();
+    if (Array.isArray(data) && data.length > 0) return data;
+    return parseCreationBlocksLocally(text);
+  } catch(e) {
+    console.error('Error parsing creation blocks:', e);
+    return parseCreationBlocksLocally(text);
+  }
+}
+
+function parseCreationBlocksLocally(text) {
+  if (!text) return [];
+  const cleaned = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/```[\w-]*\n?/g, '').replace(/```/g, '');
+  const lines = cleaned.split('\n');
+  const blocks = [];
+  let currentFile = '';
+  let collecting = false;
+  let currentCode = [];
+
+  function pushBlock() {
+    if (!currentFile) return;
+    const code = currentCode.join('\n').replace(/\s*\+##\+##\+\s*$/,'').replace(/^\s*#\+\+#\+\+#\s*/,'').trim();
+    if (code.length > 10) {
+      blocks.push({
+        file_path: currentFile,
+        code: normalizeCreationCodeLocally(currentFile, code),
+        language: currentFile.split('.').pop() || 'text'
+      });
+    }
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const fileMatch = raw.match(/^\s*(?:#\s*)?file:\s*(.+?)\s*$/i);
+    if (fileMatch) {
+      if (collecting) pushBlock();
+      currentFile = fileMatch[1].trim().replace(/[`\*\#\[\]\(\)]/g, '');
+      collecting = true;
+      currentCode = [];
+      continue;
+    }
+    if (!collecting) continue;
+    if (trimmed === '#++#++#') continue;
+    if (trimmed === '+##+##+') {
+      pushBlock();
+      collecting = false;
+      currentFile = '';
+      currentCode = [];
+      continue;
+    }
+    currentCode.push(raw);
+  }
+
+  if (collecting) pushBlock();
+  return blocks;
+}
+
+function normalizeCreationCodeLocally(filePath, code) {
+  let text = (code || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (filePath.toLowerCase().endsWith('.py')) {
+    text = text.replace(/Flask\(name\)/g, 'Flask(__name__)');
+    text = text.replace(/if\s+name\s*==\s*["']main["']\s*:/g, 'if __name__ == "__main__":');
+    text = text.replace(/if\s+name\s*==\s*__main__\s*:/g, 'if __name__ == "__main__":');
+  }
+  return text;
+}
+
+function showCreationPreview(blocks) {
+  const container = document.getElementById('patchPreviewContainer');
+  if (!container) return;
+  container.style.display = 'block';
+
+  const title = document.getElementById('patchFileTitle');
+  const body = document.getElementById('patchDiffBody');
+  const tabs = document.getElementById('creationPreviewTabs');
+
+  window._creationBlocks = Array.isArray(blocks) ? blocks : [];
+  window._activeCreationPreviewIndex = 0;
+  body.innerHTML = '';
+
+  if (!window._creationBlocks.length) {
+    title.textContent = 'Generated File Preview';
+    if (tabs) {
+      tabs.innerHTML = '';
+      tabs.style.display = 'none';
+    }
+    body.innerHTML = '<div class="chat-error">No generated files were parsed from the AI response.</div>';
+    return;
+  }
+
+  if (window._creationBlocks.length === 1) {
+    title.textContent = 'New File: ' + window._creationBlocks[0].file_path;
+  } else {
+    title.textContent = window._creationBlocks.length + ' New Files';
+  }
+
+  if (tabs) {
+    tabs.style.display = window._creationBlocks.length > 1 ? 'flex' : 'none';
+    tabs.innerHTML = window._creationBlocks.map((block, index) => `
+      <button type="button" class="creation-preview-tab${index === 0 ? ' active' : ''}" onclick="selectCreationPreview(${index})">
+        ${escapeHtml(block.file_path)}
+      </button>
+    `).join('');
+  }
+
+  const headerDiv = container.querySelector('.diff-preview-header div');
+  if (headerDiv) {
+    headerDiv.innerHTML = `
+      <button class="btn btn-primary btn-xs" id="createFilesBtn" onclick="createFilesFromBlocks()"><i class="fa-solid fa-file-circle-plus"></i> Create File${window._creationBlocks.length > 1 ? 's' : ''}</button>
+      <button class="btn btn-xs" onclick="rejectProposedPatches()">Discard</button>
+    `;
+  }
+
+  renderCreationPreviewBlock(0);
+}
+
+function selectCreationPreview(index) {
+  renderCreationPreviewBlock(index);
+}
+
+function renderCreationPreviewBlock(index) {
+  const blocks = window._creationBlocks || [];
+  const block = blocks[index];
+  const body = document.getElementById('patchDiffBody');
+  const tabs = document.getElementById('creationPreviewTabs');
+  if (!block || !body) return;
+
+  window._activeCreationPreviewIndex = index;
+
+  if (tabs) {
+    tabs.querySelectorAll('.creation-preview-tab').forEach((tab, tabIndex) => {
+      tab.classList.toggle('active', tabIndex === index);
+    });
+  }
+
+  const lang = (block.language || block.file_path.split('.').pop() || 'text').toLowerCase();
+  body.innerHTML = `
+    <div class="generated-file-preview">
+      <div class="generated-file-preview-header">
+        <span class="generated-file-name"><i class="fa-solid fa-file-code"></i> ${escapeHtml(block.file_path)}</span>
+        <span class="code-lang-badge">${escapeHtml(lang)}</span>
+      </div>
+      <pre class="generated-file-code">${escapeHtml(block.code)}</pre>
+    </div>
+  `;
+}
+
+async function createFilesFromBlocks() {
+  const blocks = window._creationBlocks;
+  if (!blocks || blocks.length === 0) return;
+
+  // Reject obvious placeholders
+  const placeholders = ["code", "code here", "your code", "content", "placeholder", "todo"];
+  for (let block of blocks) {
+    const clean = block.code.trim().toLowerCase();
+    if (clean.length < 15 && placeholders.includes(clean)) {
+      const thread = document.getElementById('chatThread');
+      thread.innerHTML += `
+        <div class="system-message error-message">
+          <i class="fa-solid fa-circle-xmark"></i>
+          <strong>Invalid code detected!</strong> The AI returned a placeholder ("${escapeHtml(block.code)}") instead of real code.
+        </div>`;
+      document.getElementById('patchPreviewContainer').style.display = 'none';
+      return;
+    }
+  }
+
+  const btn = document.getElementById('createFilesBtn');
+  if (btn) { btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Creating...'; btn.disabled = true; }
+
+  const files = blocks.map(b => ({ file_path: b.file_path, code: b.code }));
+
+  try {
+    const res = await fetch('/api/ai/create_files', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: files })
+    });
+    const data = await res.json();
+
+    if (data.success) {
+      logToConsole('Created ' + data.results.length + ' file(s)', "success");
+
+      const thread = document.getElementById('chatThread');
+      const fileList = data.results.map(r =>
+        `<span style="cursor:pointer;text-decoration:underline;color:var(--accent);" onclick="openFile('${r.file_path}')">${escapeHtml(r.file_path)}</span>`
+      ).join(', ');
+
+      thread.innerHTML += `
+        <div class="system-message success-message">
+          <i class="fa-solid fa-circle-check"></i> Created: ${fileList}
+        </div>`;
+
+      document.getElementById('patchPreviewContainer').style.display = 'none';
+      const creationTabs = document.getElementById('creationPreviewTabs');
+      if (creationTabs) {
+        creationTabs.innerHTML = '';
+        creationTabs.style.display = 'none';
+      }
+      window._creationBlocks = [];
+      window._activeCreationPreviewIndex = 0;
+      await refreshFileTree();
+      await refreshCheckpoints();
+
+      if (data.results.length > 0) {
+        openFile(data.results[0].file_path);
+      }
+    } else {
+      const thread = document.getElementById('chatThread');
+      thread.innerHTML += `
+        <div class="system-message error-message">
+          <i class="fa-solid fa-circle-xmark"></i>
+          Failed to create files: ${escapeHtml(data.error || 'Unknown error')}
+        </div>`;
+      logToConsole("Create files error: " + data.error, "error");
+    }
+  } catch(e) {
+    const thread = document.getElementById('chatThread');
+    thread.innerHTML += `
+      <div class="system-message error-message">
+        <i class="fa-solid fa-circle-xmark"></i>
+        Network error: ${escapeHtml(e.message)}
+      </div>`;
+    logToConsole("Network error: " + e.message, "error");
+  }
+
+  if (btn) { btn.innerHTML = '<i class="fa-solid fa-file-circle-plus"></i> Create Files'; btn.disabled = false; }
+}
+
+// ==================== PATCH OPERATIONS ====================
+async function previewProposedPatches(patchesText) {
+  const res = await fetch('/api/ai/preview_patch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ patches_text: patchesText }) });
+  const previews = await res.json();
+  if (previews && previews.length > 0) {
+    const container = document.getElementById('patchPreviewContainer');
+    container.style.display = 'block';
+    const creationTabs = document.getElementById('creationPreviewTabs');
+    if (creationTabs) {
+      creationTabs.innerHTML = '';
+      creationTabs.style.display = 'none';
+    }
+    window._creationBlocks = [];
+    window._activeCreationPreviewIndex = 0;
+    const diffBody = document.getElementById('patchDiffBody');
+    diffBody.innerHTML = '';
+    previews.forEach(p => {
+      document.getElementById('patchFileTitle').textContent = 'Proposed Edit: ' + p.file_path;
+      diffBody.innerHTML += `<div style="color:#4f73f6;font-weight:bold;margin-bottom:4px;">${escapeHtml(p.file_path)}</div><pre class="diff-removed" style="margin:0 0 8px 0;padding:4px 8px;">- ${escapeHtml(p.search)}</pre><pre class="diff-added" style="margin:0;padding:4px 8px;">+ ${escapeHtml(p.replace)}</pre>`;
+    });
+    const headerDiv = container.querySelector('.diff-preview-header div');
+    headerDiv.innerHTML = `
+      <button class="btn btn-primary btn-xs" onclick="applyProposedPatches()">Accept</button>
+      <button class="btn btn-xs" onclick="rejectProposedPatches()">Discard</button>
+    `;
+  }
+}
+
+async function applyProposedPatches() {
+  const btn = document.querySelector('#patchPreviewContainer .btn-primary');
+  if (btn) { btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>'; btn.disabled = true; }
+  const res = await fetch('/api/ai/apply_patch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ patches_text: latestPatchesText }) });
+  const data = await res.json();
+  if (data.success) {
+    logToConsole("Patches applied!", "success");
+    document.getElementById('chatThread').innerHTML += '<div class="system-message success-message"><i class="fa-solid fa-circle-check"></i> Patches applied! <button class="btn btn-xs" onclick="undoLastCheckpoint()"><i class="fa-solid fa-undo"></i> Undo</button></div>';
+    document.getElementById('patchPreviewContainer').style.display = 'none';
+    refreshFileTree(); refreshCheckpoints();
+    if (activeTabPath) { closeTab(activeTabPath); openFile(activeTabPath); }
+  } else {
+    document.getElementById('chatThread').innerHTML += `<div class="system-message error-message"><i class="fa-solid fa-circle-xmark"></i> ${escapeHtml(data.error)}</div>`;
+    document.getElementById('patchPreviewContainer').style.display = 'none';
+  }
+  if (btn) { btn.innerHTML = 'Accept'; btn.disabled = false; }
+}
+
+function rejectProposedPatches() {
+  document.getElementById('patchPreviewContainer').style.display = 'none';
+  const creationTabs = document.getElementById('creationPreviewTabs');
+  if (creationTabs) {
+    creationTabs.innerHTML = '';
+    creationTabs.style.display = 'none';
+  }
+  window._creationBlocks = [];
+  window._activeCreationPreviewIndex = 0;
+  logToConsole("Changes discarded.", "warning");
+}
+
+// ==================== CHECKPOINTS ====================
+async function refreshCheckpoints() {
+  const res = await fetch('/api/checkpoints/list');
+  const data = await res.json();
+  const latest = data.checkpoints ? data.checkpoints[data.checkpoints.length - 1] : null;
+  document.getElementById('latestCheckpointLabel').textContent = latest ? `Latest: ${latest.description} (${latest.rel_path})` : 'No edits recorded yet.';
+}
+
+async function undoLastCheckpoint() {
+  const res = await fetch('/api/checkpoints/undo', { method: 'POST' });
+  const data = await res.json();
+  alert(data.message);
+  refreshFileTree(); refreshCheckpoints();
+  if (activeTabPath) { closeTab(activeTabPath); openFile(activeTabPath); }
+}
+
+// ==================== SETTINGS & MODES ====================
+function openSettings() { document.getElementById('settingsOverlay').classList.add('active'); }
+function closeSettings() { document.getElementById('settingsOverlay').classList.remove('active'); }
+
+function toggleProviderSettings() {
+  const prov = document.getElementById('settingProvider').value;
+  document.getElementById('seleniumCredentials').style.display = prov === 'selenium' ? 'block' : 'none';
+  document.getElementById('directApiCredentials').style.display = prov === 'direct_api' ? 'block' : 'none';
+  document.getElementById('seleniumModes').style.display = prov === 'selenium' ? 'block' : 'none';
+}
+
+async function saveModes() {
+  const deepthink = document.getElementById('modeDeepthink').checked;
+  const search = document.getElementById('modeSearch').checked;
+  const expert = document.getElementById('modeExpert').checked;
+  const vision = document.getElementById('modeVision').checked;
+  if (deepthink) { document.getElementById('modeSearch').checked = false; document.getElementById('modeSearch').disabled = true; }
+  else { document.getElementById('modeSearch').disabled = false; }
+  await fetch('/api/ai/modes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ deepthink, search: deepthink ? false : search, expert, vision }) });
+  logToConsole("Modes updated", "success");
+}
+
+async function loadAIConfig() {
+  const res = await fetch('/api/ai/config');
+  const cfg = await res.json();
+  document.getElementById('settingProvider').value = cfg.provider || 'mock';
+  document.getElementById('settingEmail').value = cfg.email || '';
+  document.getElementById('settingPassword').value = cfg.password || '';
+  document.getElementById('settingApiEndpoint').value = cfg.api_endpoint || '';
+  document.getElementById('settingApiKey').value = cfg.api_key || '';
+  document.getElementById('settingApiModel').value = cfg.api_model || '';
+  document.getElementById('activeModelLabel').textContent = (cfg.provider || 'mock').toUpperCase();
+  document.getElementById('modeDeepthink').checked = cfg.deepthink || false;
+  document.getElementById('modeSearch').checked = cfg.search || false;
+  document.getElementById('modeExpert').checked = cfg.expert !== undefined ? cfg.expert : true;
+  document.getElementById('modeVision').checked = cfg.vision || false;
+  if (cfg.deepthink) document.getElementById('modeSearch').disabled = true;
+  toggleProviderSettings();
+}
+
+async function saveSettings() {
+  const cfg = {
+    provider: document.getElementById('settingProvider').value,
+    email: document.getElementById('settingEmail').value,
+    password: document.getElementById('settingPassword').value,
+    api_endpoint: document.getElementById('settingApiEndpoint').value,
+    api_key: document.getElementById('settingApiKey').value,
+    api_model: document.getElementById('settingApiModel').value
+  };
+  await fetch('/api/ai/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+  closeSettings();
+  document.getElementById('activeModelLabel').textContent = cfg.provider.toUpperCase();
+  logToConsole("Settings saved", "success");
+}
+
+// ==================== COMMAND PALETTE ====================
+let cpIdx = 0;
+let cpItems = [];
+
+function setupKeyboardShortcuts() {
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'p') { e.preventDefault(); triggerCommandPalette(); }
+    if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); if (activeTabPath) { const t = openTabs.find(t => t.path === activeTabPath); if (t) saveFile(activeTabPath, activeEditor.getValue()); } }
+  });
+}
+
+function triggerCommandPalette() {
+  const overlay = document.getElementById('commandPaletteOverlay');
+  overlay.classList.toggle('active');
+  if (overlay.classList.contains('active')) { document.getElementById('cmdPaletteInput').value = ''; document.getElementById('cmdPaletteInput').focus(); renderCPResults([]); }
+}
+
+function handleCmdPaletteSearch() {
+  const q = document.getElementById('cmdPaletteInput').value.trim().toLowerCase();
+  const actions = [
+    { title: "Split Editor", type: "action", action: splitPaneEditor },
+    { title: "Undo Last Edit", type: "action", action: undoLastCheckpoint },
+    { title: "New AI Chat", type: "action", action: startNewChat },
+    { title: "Refresh Explorer", type: "action", action: refreshFileTree },
+    { title: "Open Settings", type: "action", action: openSettings }
+  ];
+  const files = fileIndex.map(p => ({ title: `Open: ${p}`, type: "file", path: p }));
+  const merged = [...actions, ...files];
+  renderCPResults(q ? merged.filter(i => i.title.toLowerCase().includes(q)) : merged.slice(0, 10));
+}
+
+function renderCPResults(items) {
+  cpItems = items; cpIdx = 0;
+  const list = document.getElementById('cmdPaletteList');
+  list.innerHTML = '';
+  items.forEach((item, idx) => {
+    const div = document.createElement('div');
+    div.className = 'modal-item';
+    if (idx === 0) div.classList.add('selected');
+    div.innerHTML = `<span>${escapeHtml(item.title)}</span><span style="font-size:10px;color:var(--text-muted);">${item.type.toUpperCase()}</span>`;
+    div.onclick = () => runCPItem(item);
+    list.appendChild(div);
+  });
+}
+
+function handleCmdPaletteKeyDown(e) {
+  const items = document.querySelectorAll('#cmdPaletteList .modal-item');
+  if (!items.length) return;
+  if (e.key === 'ArrowDown') { e.preventDefault(); items[cpIdx].classList.remove('selected'); cpIdx = (cpIdx + 1) % items.length; items[cpIdx].classList.add('selected'); items[cpIdx].scrollIntoView({ block: 'nearest' }); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); items[cpIdx].classList.remove('selected'); cpIdx = (cpIdx - 1 + items.length) % items.length; items[cpIdx].classList.add('selected'); items[cpIdx].scrollIntoView({ block: 'nearest' }); }
+  else if (e.key === 'Enter') { e.preventDefault(); if (cpItems[cpIdx]) runCPItem(cpItems[cpIdx]); }
+  else if (e.key === 'Escape') { triggerCommandPalette(); }
+}
+
+function runCPItem(item) { triggerCommandPalette(); if (item.type === 'action') item.action(); else if (item.type === 'file') openFile(item.path); }
+
+function splitPaneEditor() {
+  const split = document.getElementById('monacoEditorPaneSplit');
+  if (!isSplitActive) { split.style.display = 'block'; activeSplitEditor = monaco.editor.create(split, { value: activeEditor.getValue(), language: 'python', theme: 'vs-dark', automaticLayout: true, fontSize: 13, minimap: { enabled: false } }); isSplitActive = true; }
+  else { split.style.display = 'none'; if (activeSplitEditor) { activeSplitEditor.dispose(); activeSplitEditor = null; } isSplitActive = false; }
+}
+
+// ==================== UTILITIES ====================
+function switchBottomTab(tabId) {
+  document.querySelectorAll('.bottom-tab').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.bottom-tab').forEach(el => { if (el.textContent.toLowerCase().includes(tabId)) el.classList.add('active'); });
+  document.querySelectorAll('.bottom-tab-content').forEach(el => el.style.display = 'none');
+  const target = document.getElementById(`tabContent-${tabId}`);
+  if (target) target.style.display = tabId === 'terminal' ? 'flex' : 'block';
+}
+
+function logToConsole(msg, type = "info") {
+  const out = document.getElementById('tabContent-output');
+  const d = new Date().toLocaleTimeString();
+  const colors = { info: "var(--text-secondary)", success: "var(--success)", error: "var(--danger)", warning: "var(--warning)" };
+  out.innerHTML += `<div style="color:${colors[type] || colors.info}">[${d}] ${escapeHtml(msg)}</div>`;
+  out.scrollTop = out.scrollHeight;
+}
+
+function escapeHtml(text) {
+  if (!text) return "";
+  return text.toString().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+
+function getCurrentTime() { return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+
+function filterFileTree() {
+  const query = document.getElementById('fileSearch').value.toLowerCase();
+  document.querySelectorAll('.tree-node').forEach(el => {
+    el.style.display = !query || el.textContent.toLowerCase().includes(query) ? 'flex' : 'none';
+  });
+}
+.
+.
+=========================================
+FILE: index.html 
+PATH: E:\Development\ANTIGRAVITY\New folder\templates\index.html 
+=========================================
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Antigravity AI Code Environment</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.6/require.min.js"></script>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+
+  <header class="app-header">
+    <div class="app-brand">
+      <div class="logo-symbol"><i class="fa-solid fa-feather-pointed"></i></div>
+      <h1>Antigravity<span>.ai</span></h1>
+    </div>
+    <div class="app-actions">
+      <div class="status-badge">
+        <div class="status-dot online" id="statusDot"></div>
+        <span id="statusText">Ready</span>
+      </div>
+      <button class="btn" onclick="openSettings()"><i class="fa-solid fa-sliders"></i> Settings</button>
+      <button class="btn btn-primary" onclick="triggerCommandPalette()"><i class="fa-solid fa-keyboard"></i> Cmd Palette</button>
+    </div>
+  </header>
+
+  <div class="app-body">
+    <div class="panel-container-top">
+      
+      <div class="panel left-panel" id="leftPanel">
+        <div class="panel-header">
+          <h3>Explorer</h3>
+          <div>
+            <button class="btn-icon" onclick="createNewFilePrompt()"><i class="fa-solid fa-file-plus"></i></button>
+            <button class="btn-icon" onclick="refreshFileTree()"><i class="fa-solid fa-arrows-rotate"></i></button>
+          </div>
+        </div>
+        <div class="file-search-box">
+          <input type="text" id="fileSearch" placeholder="Filter files..." oninput="filterFileTree()">
+        </div>
+        <div class="panel-content" id="fileTreeContainer"></div>
+      </div>
+
+      <div class="resizer-h" id="resizerL"></div>
+
+      <div class="panel center-panel" id="centerPanel">
+        <div class="tab-bar" id="editorTabs"></div>
+        <div class="breadcrumbs" id="editorBreadcrumbs">
+          <span>workspace</span> <i class="fa-solid fa-chevron-right"></i> <span>no file open</span>
+        </div>
+        <div class="editor-container-wrapper">
+          <div class="editor-pane" id="monacoEditorPane"></div>
+          <div class="editor-pane" id="monacoEditorPaneSplit" style="display:none;"></div>
+        </div>
+      </div>
+
+      <div class="resizer-h" id="resizerR"></div>
+
+      <div class="panel right-panel" id="rightPanel">
+        <div class="panel-header">
+          <h3>AI Chat</h3>
+          <span id="activeModelLabel" style="font-size:9px;color:var(--text-muted);">mock</span>
+        </div>
+        <div class="panel-content" style="display:flex;flex-direction:column;">
+          
+          <div id="reasoningContainer" class="reasoning-box" style="display:none;">
+            <i class="fa-solid fa-brain"></i> Thinking...
+          </div>
+
+          <div style="flex:1;overflow-y:auto;" id="chatScrollArea">
+            <div class="chat-thread" id="chatThread">
+              <div class="chat-message-wrapper ai-wrapper">
+                <div class="chat-avatar ai-avatar"><i class="fa-solid fa-robot"></i></div>
+                <div class="chat-bubble-enhanced ai-bubble">
+                  <div class="chat-message-text">
+                    <p>Hello! I am your AI coding assistant.</p>
+                  </div>
+                  <div class="chat-timestamp">ready</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="checkpointSection">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <span style="font-size:11px;font-weight:600;color:var(--text-secondary);">History</span>
+              <button class="btn" style="padding:2px 6px;font-size:10px;" onclick="undoLastCheckpoint()"><i class="fa-solid fa-undo"></i> Undo</button>
+            </div>
+            <div id="latestCheckpointLabel" style="font-size:10px;color:var(--text-muted);">No edits yet</div>
+          </div>
+
+          <div id="patchPreviewContainer" style="display:none;">
+            <div class="diff-preview-box">
+              <div class="diff-preview-header">
+                <span id="patchFileTitle">Proposed Edit</span>
+                <div>
+                  <button class="btn btn-primary btn-xs" onclick="applyProposedPatches()">Accept</button>
+                  <button class="btn btn-xs" onclick="rejectProposedPatches()">Discard</button>
+                </div>
+              </div>
+              <div class="creation-preview-tabs" id="creationPreviewTabs" style="display:none;"></div>
+              <div class="diff-preview-body" id="patchDiffBody"></div>
+            </div>
+          </div>
+
+          <div class="chat-input-wrapper">
+            <textarea id="aiMessageInput" placeholder="Ask AI... (Enter to send)" onkeydown="handleChatKeydown(event)"></textarea>
+            <div class="chat-input-row">
+              <span class="chat-input-hint"><kbd>Enter</kbd> send <kbd>Shift+Enter</kbd> line</span>
+              <div style="display:flex;gap:6px;">
+                <button class="btn btn-xs" onclick="startNewChat()"><i class="fa-solid fa-plus"></i> New</button>
+                <button class="btn btn-primary btn-xs" onclick="sendAIChatMessage()"><i class="fa-solid fa-paper-plane"></i> Ask</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="resizer-v" id="resizerB"></div>
+
+    <div class="panel bottom-panel" id="bottomPanel">
+      <div class="bottom-tabs">
+        <div class="bottom-tab active" onclick="switchBottomTab('terminal')">Terminal</div>
+        <div class="bottom-tab" onclick="switchBottomTab('output')">Output</div>
+      </div>
+      
+      <div class="bottom-tab-content" id="tabContent-terminal" style="display:flex;flex-direction:column;">
+        <div style="flex:1;overflow-y:auto;padding:4px 0;" id="terminalConsole">
+          <span style="color:var(--success);">Welcome to Antigravity Terminal.</span><br>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;border-top:1px solid var(--border);padding-top:4px;">
+          <span style="color:var(--accent);font-weight:bold;font-family:var(--font-mono);">$</span>
+          <input type="text" id="terminalInput" placeholder="Run command..." style="flex:1;background:transparent;border:none;outline:none;color:#fff;font-family:var(--font-mono);font-size:12px;" onkeydown="handleTerminalCommand(event)">
+        </div>
+      </div>
+
+      <div class="bottom-tab-content" id="tabContent-output" style="display:none;"></div>
+    </div>
+  </div>
+
+  <!-- Command Palette -->
+  <div class="overlay" id="commandPaletteOverlay" onclick="if(event.target===this)triggerCommandPalette()">
+    <div class="modal-box">
+      <input type="text" class="modal-input" id="cmdPaletteInput" placeholder="Search files or commands..." oninput="handleCmdPaletteSearch()" onkeydown="handleCmdPaletteKeyDown(event)">
+      <div class="modal-list" id="cmdPaletteList"></div>
+    </div>
+  </div>
+
+  <!-- Settings -->
+  <div class="overlay" id="settingsOverlay" onclick="if(event.target===this)closeSettings()">
+    <div class="modal-box" style="padding:20px;max-width:560px;">
+      <h3 style="margin-bottom:16px;"><i class="fa-solid fa-gear"></i> Settings</h3>
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        
+        <div>
+          <label style="font-size:11px;color:var(--text-secondary);display:block;margin-bottom:4px;">LLM Provider</label>
+          <select id="settingProvider" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);" onchange="toggleProviderSettings()">
+            <option value="mock">Mock Engine</option>
+            <option value="selenium">DeepSeek Selenium</option>
+            <option value="direct_api">Direct API</option>
+          </select>
+        </div>
+
+        <div id="seleniumCredentials" style="display:none;">
+          <div style="margin-bottom:8px;">
+            <label style="font-size:11px;color:var(--text-secondary);">Email</label>
+            <input type="text" id="settingEmail" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-secondary);">Password</label>
+            <input type="password" id="settingPassword" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+        </div>
+
+        <div id="directApiCredentials" style="display:none;">
+          <div style="margin-bottom:8px;">
+            <label style="font-size:11px;color:var(--text-secondary);">Endpoint</label>
+            <input type="text" id="settingApiEndpoint" value="https://api.openai.com/v1/chat/completions" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="font-size:11px;color:var(--text-secondary);">API Key</label>
+            <input type="password" id="settingApiKey" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-secondary);">Model</label>
+            <input type="text" id="settingApiModel" value="gpt-4o" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+        </div>
+
+        <div id="seleniumModes" style="display:none;border-top:1px solid var(--border);padding-top:12px;">
+          <label style="font-size:11px;color:var(--text-secondary);display:block;margin-bottom:8px;">DeepSeek Modes</label>
+          
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 14 14" fill="none"><path d="M7.064 5.933c.624 0 1.13.506 1.13 1.13 0 .623-.506 1.128-1.13 1.128-.623 0-1.128-.505-1.128-1.129 0-.623.506-1.129 1.129-1.129z" fill="currentColor"/><path fill-rule="evenodd" d="M8.682.964a4.74 4.74 0 013.881.347 2.82 2.82 0 01.348 3.882 6.3 6.3 0 01-.814 1.704 3.6 3.6 0 01.94 1.91 2.82 2.82 0 01-.348 3.881 2.82 2.82 0 01-3.882.348 6.3 6.3 0 01-1.91-.94 6.3 6.3 0 01-1.703.815 2.82 2.82 0 01-3.882-.348 2.82 2.82 0 01-.347-3.882 6.3 6.3 0 01.865-1.79 5.5 5.5 0 01-.74-1.573A2.82 2.82 0 011.436 1.436a2.82 2.82 0 013.882-.347 6.3 6.3 0 011.574.74 6.3 6.3 0 011.79-.865zm2.675 7.048a5.6 5.6 0 01-1.548 1.798 4.5 4.5 0 011.345.696c.197.142.367.327.488.55.18.332.206.72.067 1.333a1.63 1.63 0 01-.839.839 1.62 1.62 0 01-1.333-.067 1.6 1.6 0 01-.55-.488 4.6 4.6 0 01-.697-1.345 5.6 5.6 0 01-1.797 1.548 5.6 5.6 0 01-1.797-1.548 4.6 4.6 0 01-.696 1.345 1.6 1.6 0 01-.55.488 1.62 1.62 0 01-1.334.067 1.63 1.63 0 01-.838-.839 1.62 1.62 0 01.067-1.333 1.6 1.6 0 01.488-.55 4.5 4.5 0 011.345-.697 5.6 5.6 0 01-1.548-1.797 5.6 5.6 0 011.548-1.797 4.5 4.5 0 01-.696-1.345 1.6 1.6 0 01-.488-.55 1.62 1.62 0 01-.067-1.334 1.63 1.63 0 01.838-.838 1.62 1.62 0 011.334.067 1.6 1.6 0 01.55.488 4.6 4.6 0 01.697 1.345 5.6 5.6 0 011.797-1.548 5.6 5.6 0 011.797 1.548 4.6 4.6 0 011.345-.697 1.6 1.6 0 01.55-.488 1.62 1.62 0 011.333-.067 1.63 1.63 0 01.839.838 1.62 1.62 0 01-.067 1.334 1.6 1.6 0 01-.488.55 4.5 4.5 0 01-1.345.696z" fill="currentColor"/></svg>
+            </div>
+            <span class="mode-toggle-label">DeepThink (R1)</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeDeepthink" onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 14 14" fill="none"><path fill-rule="evenodd" d="M7 .15a6.85 6.85 0 110 13.7A6.85 6.85 0 01.15 7 6.85 6.85 0 017 .15zM5.378 7.6c.049 1.432.27 2.697.596 3.62.186.527.396.91.6 1.15.204.24.35.28.426.28.077 0 .223-.04.427-.28.204-.24.413-.623.6-1.15.326-.923.547-2.188.595-3.62H5.378zm-3.996 0c.233 2.205 1.734 4.03 3.76 4.736-.11-.223-.21-.463-.3-.717-.379-1.074-.614-2.48-.663-4.02H1.382zm8.44 0c-.05 1.54-.285 2.945-.665 4.02-.09.253-.19.493-.3.716 2.027-.704 3.529-2.53 3.762-4.736H9.82zM7 1.35c-.077 0-.223.04-.427.28-.204.24-.413.623-.6 1.15-.326.924-.547 2.188-.595 3.62h3.244c-.049-1.432-.27-2.696-.596-3.62-.186-.527-.396-.91-.6-1.15-.204-.24-.35-.28-.426-.28zm1.856.313c.11.224.211.464.3.718.38 1.074.615 2.48.665 4.02h2.797c-.233-2.206-1.735-4.032-3.762-4.738zm-3.714 0c-2.027.706-3.528 2.532-3.76 4.738h2.796c.05-1.54.285-2.946.664-4.02.09-.254.19-.494.3-.718z" fill="currentColor"/></svg>
+            </div>
+            <span class="mode-toggle-label">Web Search</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeSearch" onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2.147h2.795c.665 0 1.287.33 1.659.882l1.972 2.927c.255.378.221.88-.08 1.222l-5.598 6.316c-.398.449-1.099.449-1.497 0l-5.596-6.316c-.302-.341-.335-.844-.08-1.222l1.971-2.927c.372-.552.994-.882 1.66-.882H8z" stroke="currentColor" stroke-width="1.3"/><path d="M3.85 6.088h8.3" stroke="currentColor" stroke-width="1.3"/></svg>
+            </div>
+            <span class="mode-toggle-label">Expert</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeExpert" checked onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1.274" y="2.115" width="13.452" height="11.771" rx="3.2" stroke="currentColor" stroke-width="1.3"/><path d="M12.204 6.319a1.682 1.682 0 11-3.363 0 1.682 1.682 0 013.363 0z" stroke="currentColor" stroke-width="1.3"/><path d="M1.274 9.682c1.212-.91 1.818-1.364 2.475-1.5.541-.111 1.103-.071 1.623.116.63.227 1.166.763 2.237 1.834l3.754 3.753" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+            </div>
+            <span class="mode-toggle-label">Vision</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeVision" onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+          <button class="btn" onclick="closeSettings()">Cancel</button>
+          <button class="btn btn-primary" onclick="saveSettings()">Save & Connect</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/app.js?v=3"></script>
+</body>
+</html>
+.
+.

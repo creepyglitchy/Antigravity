@@ -1,0 +1,339 @@
+<!DOCTYPE html><html lang="en"> <head> <meta charset="UTF-8"> <meta name="viewport" content="width=device-width, initial-scale=1.0"> <title>Antigravity Analytics</title> <style> * { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+background: #0a0a0f;
+color: #e0e0e0;
+line-height: 1.6;
+overflow-x: hidden;
+}
+nav {
+display: flex;
+justify-content: space-between;
+align-items: center;
+padding: 1.5rem 6rem;
+background: rgba(10, 10, 15, 0.85);
+backdrop-filter: blur(20px);
+-webkit-backdrop-filter: blur(20px);
+border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+position: sticky;
+top: 0;
+z-index: 100;
+}
+.logo {
+font-size: 1.6rem;
+font-weight: 700;
+letter-spacing: -0.5px;
+color: #fff;
+}
+.logo span {
+background: linear-gradient(135deg, #6c5ce7, #a29bfe);
+-webkit-background-clip: text;
+-webkit-text-fill-color: transparent;
+background-clip: text;
+}
+.nav-links {
+display: flex;
+list-style: none;
+gap: 2.5rem;
+align-items: center;
+}
+.nav-links a {
+text-decoration: none;
+color: #b0b0b0;
+font-weight: 500;
+font-size: 0.95rem;
+transition: color 0.2s;
+}
+.nav-links a:hover {
+color: #fff;
+}
+.btn-primary {
+background: linear-gradient(135deg, #6c5ce7, #8e7cf3);
+color: #fff;
+padding: 0.7rem 1.6rem;
+border-radius: 50px;
+font-weight: 600;
+text-decoration: none;
+font-size: 0.9rem;
+transition: transform 0.2s, box-shadow 0.2s;
+border: none;
+cursor: pointer;
+}
+.btn-primary:hover {
+transform: translateY(-2px);
+box-shadow: 0 10px 30px rgba(108, 92, 231, 0.35);
+}
+.hero {
+display: flex;
+align-items: center;
+justify-content: space-between;
+padding: 6rem 6rem;
+min-height: 85vh;
+background: radial-gradient(ellipse at 20% 50%, rgba(108, 92, 231, 0.08) 0%, transparent 60%),
+radial-gradient(ellipse at 80% 20%, rgba(162, 155, 254, 0.05) 0%, transparent 60%);
+}
+.hero-content {
+max-width: 620px;
+}
+.badge {
+display: inline-block;
+background: rgba(108, 92, 231, 0.15);
+color: #a29bfe;
+padding: 0.4rem 1rem;
+border-radius: 50px;
+font-size: 0.8rem;
+font-weight: 600;
+letter-spacing: 0.5px;
+margin-bottom: 1.5rem;
+border: 1px solid rgba(108, 92, 231, 0.25);
+}
+.hero h1 {
+font-size: 3.8rem;
+font-weight: 800;
+line-height: 1.15;
+letter-spacing: -1.5px;
+color: #fff;
+margin-bottom: 1.5rem;
+}
+.hero h1 span {
+background: linear-gradient(135deg, #6c5ce7, #fd79a8);
+-webkit-background-clip: text;
+-webkit-text-fill-color: transparent;
+background-clip: text;
+}
+.hero p {
+font-size: 1.15rem;
+color: #909090;
+margin-bottom: 2.5rem;
+max-width: 500px;
+}
+.hero-buttons {
+display: flex;
+gap: 1rem;
+}
+.btn-secondary {
+background: transparent;
+color: #d0d0d0;
+padding: 0.7rem 1.6rem;
+border-radius: 50px;
+font-weight: 600;
+text-decoration: none;
+font-size: 0.9rem;
+border: 1px solid rgba(255, 255, 255, 0.2);
+transition: border-color 0.2s, color 0.2s;
+}
+.btn-secondary:hover {
+border-color: rgba(255, 255, 255, 0.5);
+color: #fff;
+}
+.hero-visual {
+position: relative;
+}
+.dashboard-mock {
+width: 520px;
+height: 380px;
+background: rgba(20, 20, 30, 0.7);
+border: 1px solid rgba(255, 255, 255, 0.08);
+border-radius: 20px;
+padding: 1.5rem;
+backdrop-filter: blur(10px);
+box-shadow: 0 40px 80px rgba(0, 0, 0, 0.5);
+}
+.mock-header {
+display: flex;
+gap: 0.5rem;
+margin-bottom: 1.5rem;
+}
+.mock-dot {
+width: 12px;
+height: 12px;
+border-radius: 50%;
+}
+.mock-dot:nth-child(1) { background: #ff5f57; }
+.mock-dot:nth-child(2) { background: #febc2e; }
+.mock-dot:nth-child(3) { background: #28c840; }
+.mock-chart {
+display: flex;
+align-items: flex-end;
+gap: 1rem;
+height: 180px;
+margin-bottom: 1.5rem;
+}
+.bar {
+flex: 1;
+border-radius: 8px 8px 0 0;
+background: linear-gradient(180deg, #6c5ce7, #a29bfe);
+animation: growUp 0.8s ease-out forwards;
+transform-origin: bottom;
+}
+.bar:nth-child(1) { height: 65%; animation-delay: 0.1s; }
+.bar:nth-child(2) { height: 90%; animation-delay: 0.2s; }
+.bar:nth-child(3) { height: 45%; animation-delay: 0.3s; }
+.bar:nth-child(4) { height: 78%; animation-delay: 0.4s; }
+.bar:nth-child(5) { height: 55%; animation-delay: 0.5s; }
+.bar:nth-child(6) { height: 95%; animation-delay: 0.6s; }
+.bar:nth-child(7) { height: 70%; animation-delay: 0.7s; }
+@keyframes growUp {
+from { transform: scaleY(0); opacity: 0; }
+to { transform: scaleY(1); opacity: 1; }
+}
+.mock-stats {
+display: flex;
+gap: 1.5rem;
+}
+.mock-stat {
+flex: 1;
+background: rgba(255, 255, 255, 0.03);
+border-radius: 12px;
+padding: 1rem;
+}
+.mock-stat-label {
+font-size: 0.75rem;
+color: #707070;
+margin-bottom: 0.3rem;
+text-transform: uppercase;
+letter-spacing: 1px;
+}
+.mock-stat-value {
+font-size: 1.5rem;
+font-weight: 700;
+color: #fff;
+}
+.mock-stat-value.green { color: #28c840; }
+.mock-stat-value.purple { color: #a29bfe; }
+.features {
+padding: 6rem 6rem;
+background: #0d0d14;
+}
+.features h2 {
+text-align: center;
+font-size: 2.4rem;
+font-weight: 700;
+color: #fff;
+margin-bottom: 1rem;
+letter-spacing: -0.5px;
+}
+.features-sub {
+text-align: center;
+color: #707070;
+margin-bottom: 4rem;
+font-size: 1.05rem;
+}
+.features-grid {
+display: grid;
+grid-template-columns: repeat(3, 1fr);
+gap: 2rem;
+max-width: 1100px;
+margin: 0 auto;
+}
+.feature-card {
+background: rgba(20, 20, 30, 0.5);
+border: 1px solid rgba(255, 255, 255, 0.05);
+border-radius: 16px;
+padding: 2rem;
+transition: border-color 0.3s, transform 0.3s;
+}
+.feature-card:hover {
+border-color: rgba(108, 92, 231, 0.4);
+transform: translateY(-4px);
+}
+.feature-icon {
+font-size: 2rem;
+margin-bottom: 1.2rem;
+}
+.feature-card h3 {
+color: #fff;
+font-size: 1.2rem;
+margin-bottom: 0.7rem;
+font-weight: 600;
+}
+.feature-card p {
+color: #808080;
+font-size: 0.95rem;
+}
+.cta {
+text-align: center;
+padding: 6rem 2rem;
+background: radial-gradient(ellipse at center, rgba(108, 92, 231, 0.1) 0%, transparent 70%);
+}
+.cta h2 {
+font-size: 2.6rem;
+font-weight: 700;
+color: #fff;
+margin-bottom: 1rem;
+letter-spacing: -0.5px;
+}
+.cta p {
+color: #808080;
+margin-bottom: 2rem;
+font-size: 1.1rem;
+}
+footer {
+border-top: 1px solid rgba(255, 255, 255, 0.05);
+padding: 2rem 6rem;
+display: flex;
+justify-content: space-between;
+align-items: center;
+color: #606060;
+font-size: 0.9rem;
+}
+.footer-links {
+display: flex;
+gap: 2rem;
+}
+.footer-links a {
+color: #606060;
+text-decoration: none;
+transition: color 0.2s;
+}
+.footer-links a:hover {
+color: #b0b0b0;
+}
+@media (max-width: 1024px) {
+.hero {
+flex-direction: column;
+padding: 3rem 2rem;
+text-align: center;
+}
+.hero-content {
+max-width: 100%;
+margin-bottom: 3rem;
+}
+.hero p {
+max-width: 100%;
+}
+.hero-buttons {
+justify-content: center;
+}
+.dashboard-mock {
+width: 100%;
+max-width: 500px;
+}
+.features-grid {
+grid-template-columns: 1fr 1fr;
+}
+nav {
+padding: 1rem 2rem;
+}
+footer {
+flex-direction: column;
+gap: 1rem;
+padding: 2rem;
+}
+}
+@media (max-width: 600px) {
+.hero h1 {
+font-size: 2.4rem;
+}
+.features-grid {
+grid-template-columns: 1fr;
+}
+.features {
+padding: 3rem 1.5rem;
+}
+.nav-links {
+gap: 1rem;
+}
+}
+</style>
+</head> <body> <nav> <div class="logo">Antigravity<span>.</span></div> <ul class="nav-links"> <li><a href="#">Platform</a></li> <li><a href="#">Solutions</a></li> <li><a href="#">Docs</a></li> <li><a href="#">Pricing</a></li> <li><a href="#" class="btn-primary">Start Free</a></li> </ul> </nav> <section class="hero"> <div class="hero-content"> <div class="badge">🚀 Now in Public Beta</div> <h1>Unlock <span>intelligence</span> from your data</h1> <p> Antigravity Analytics transforms raw data into actionable insights using advanced machine learning models — beautifully visualized in real time. </p> <div class="hero-buttons"> <a href="#" class="btn-primary">Get Started Free</a> <a href="#" class="btn-secondary">Watch Demo →</a> </div> </div> <div class="hero-visual"> <div class="dashboard-mock"> <div class="mock-header"> <div class="mock-dot"></div> <div class="mock-dot"></div> <div class="mock-dot"></div> </div> <div class="mock-chart"> <div class="bar"></div> <div class="bar"></div> <div class="bar"></div> <div class="bar"></div> <div class="bar"></div> <div class="bar"></div> <div class="bar"></div> </div> <div class="mock-stats"> <div class="mock-stat"> <div class="mock-stat-label">Revenue</div> <div class="mock-stat-value green">$48.2K</div> </div> <div class="mock-stat"> <div class="mock-stat-label">Users</div> <div class="mock-stat-value">12,840</div> </div> <div class="mock-stat"> <div class="mock-stat-label">Accuracy</div> <div class="mock-stat-value purple">99.7%</div> </div> </div> </div> </div> </section> <section class="features"> <h2>Everything you need to scale</h2> <p class="features-sub">Powerful tools that grow with your business.</p> <div class="features-grid"> <div class="feature-card"> <div class="feature-icon">⚡</div> <h3>Real-Time Processing</h3> <p>Ingest and analyze streaming data with sub-second latency. Built for high-throughput pipelines.</p> </div> <div class="feature-card"> <div class="feature-icon">🧠</div> <h3>AI Forecasting</h3> <p>Predict trends, detect anomalies, and surface opportunities before your competition does.</p> </div> <div class="feature-card"> <div class="feature-icon">🔒</div> <h3>Enterprise Security</h3> <p>SOC 2 Type II certified, end-to-end encryption, and granular access controls you can trust.</p> </div> <div class="feature-card"> <div class="feature-icon">📊</div> <h3>Custom Dashboards</h3> <p>Drag-and-drop widgets, interactive charts, and shareable reports tailored to your team.</p> </div> <div class="feature-card"> <div class="feature-icon">🔗</div> <h3>250+ Integrations</h3> <p>Connect your stack seamlessly — Postgres, Snowflake, Stripe, Salesforce, and more.</p> </div> <div class="feature-card"> <div class="feature-icon">💬</div> <h3>Collaborative Workspaces</h3> <p>Annotate, discuss, and share insights directly inside the platform with your entire team.</p> </div> </div> </section> <section class="cta"> <h2>Ready to defy data gravity?</h2> <p>Join thousands of teams already using Antigravity. No credit card required.</p> <a href="#" class="btn-primary" style="font-size: 1rem; padding: 0.9rem 2.2rem;">Start Building Free</a> </section> <footer> <span>© 2026 Antigravity Analytics. All rights reserved.</span> <div class="footer-links"> <a href="#">Privacy</a> <a href="#">Terms</a> <a href="#">Contact</a> </div> </footer> </body> </html> }}html.end

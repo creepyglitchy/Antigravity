@@ -1,0 +1,109 @@
+<!DOCTYPE html><html lang="en"> <head> <meta charset="UTF-8"> <meta name="viewport" content="width=device-width, initial-scale=1.0"> <title>Gravity Well</title> <style> body { margin:0; background:#050510; display:flex; justify-content:center; align-items:center; height:100vh; overflow:hidden; cursor:none; } canvas { border-radius:8px; } </style> </head> <body> <canvas id="c"></canvas> <script> const canvas = document.getElementById('c'); const ctx = canvas.getContext('2d');
+const G = 2.5;
+const particles = [];
+let mouse = { x: canvas.width/2, y: canvas.height/2, active: false };
+
+class Particle {
+constructor(x, y, vx, vy) {
+this.x = x; this.y = y;
+this.vx = vx || (Math.random()-0.5)4;
+this.vy = vy || (Math.random()-0.5)4;
+this.trail = [];
+this.hue = Math.random()*60 + 190;
+}
+
+applyForce(target, strength) {
+const dx = target.x - this.x;
+const dy = target.y - this.y;
+const dist = Math.sqrt(dxdx + dydy) || 1;
+const force = (G * strength) / (dist * dist + 50);
+this.vx += (dx/dist) * force;
+this.vy += (dy/dist) * force;
+this.vx *= 0.999;
+this.vy *= 0.999;
+}
+
+update() {
+this.x += this.vx;
+this.y += this.vy;
+this.trail.push({x:this.x, y:this.y});
+if (this.trail.length > 25) this.trail.shift();
+}
+
+draw() {
+for (let i=0; i<this.trail.length-1; i++) {
+const alpha = i / this.trail.length;
+ctx.beginPath();
+ctx.moveTo(this.trail[i].x, this.trail[i].y);
+ctx.lineTo(this.trail[i+1].x, this.trail[i+1].y);
+ctx.strokeStyle = hsla(${this.hue},80%,60%,${alpha*0.5});
+ctx.lineWidth = alpha2;
+ctx.stroke();
+}
+ctx.beginPath();
+ctx.arc(this.x, this.y, 3, 0, Math.PI2);
+ctx.fillStyle = hsl(${this.hue},80%,70%);
+ctx.fill();
+ctx.shadowBlur = 12;
+ctx.shadowColor = hsl(${this.hue},80%,60%);
+ctx.fill();
+ctx.shadowBlur = 0;
+}
+}
+
+canvas.addEventListener('mousemove', e => {
+mouse.x = e.clientX;
+mouse.y = e.clientY;
+mouse.active = true;
+});
+
+canvas.addEventListener('click', e => {
+for (let i=0; i<15; i++) {
+const angle = Math.random()Math.PI2;
+const speed = Math.random()3+1;
+particles.push(new Particle(e.clientX, e.clientY,
+Math.cos(angle)speed, Math.sin(angle)*speed));
+}
+});
+
+function drawCursor() {
+if (!mouse.active) return;
+ctx.beginPath();
+ctx.arc(mouse.x, mouse.y, 8, 0, Math.PI2);
+ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+ctx.lineWidth = 1.5;
+ctx.stroke();
+ctx.beginPath();
+ctx.arc(mouse.x, mouse.y, 2, 0, Math.PI2);
+ctx.fillStyle = '#fff';
+ctx.fill();
+}
+
+function loop() {
+ctx.fillStyle = 'rgba(5,5,16,0.2)';
+ctx.fillRect(0,0,canvas.width,canvas.height);
+
+for (let p of particles) {
+if (mouse.active) p.applyForce(mouse, 15);
+p.update();
+p.draw();
+
+if (p.x<-50||p.x>canvas.width+50||p.y<-50||p.y>canvas.height+50) {
+particles.splice(particles.indexOf(p),1);
+}
+}
+
+drawCursor();
+requestAnimationFrame(loop);
+}
+
+for (let i=0; i<30; i++) {
+particles.push(new Particle(
+Math.random()canvas.width,
+Math.random()canvas.height));
+}
+
+loop();
+</script>
+
+</body> </html>

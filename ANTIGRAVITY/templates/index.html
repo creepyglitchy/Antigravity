@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Antigravity AI Code Environment</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.6/require.min.js"></script>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+
+  <header class="app-header">
+    <div class="app-brand">
+      <div class="logo-symbol"><i class="fa-solid fa-feather-pointed"></i></div>
+      <h1>Antigravity<span>.ai</span></h1>
+    </div>
+    <div class="app-actions">
+      <div class="status-badge">
+        <div class="status-dot online" id="statusDot"></div>
+        <span id="statusText">Ready</span>
+      </div>
+      <button class="btn" onclick="toggleTheme()"><i class="fa-solid fa-circle-half-stroke"></i> Theme</button>
+      <button class="btn" onclick="openSettings()"><i class="fa-solid fa-sliders"></i> Settings</button>
+      <button class="btn btn-primary" onclick="triggerCommandPalette()"><i class="fa-solid fa-keyboard"></i> Cmd Palette</button>
+    </div>
+  </header>
+
+  <div class="app-body">
+    <div class="panel-container-top">
+      
+      <div class="panel left-panel" id="leftPanel">
+        <div class="panel-header">
+          <h3>Explorer</h3>
+          <div>
+            <button class="btn-icon" onclick="createNewFilePrompt()"><i class="fa-solid fa-file-plus"></i></button>
+            <button class="btn-icon" onclick="refreshFileTree()"><i class="fa-solid fa-arrows-rotate"></i></button>
+          </div>
+        </div>
+        <div class="file-search-box">
+          <input type="text" id="fileSearch" placeholder="Filter files..." oninput="filterFileTree()">
+        </div>
+        <div class="panel-content" id="fileTreeContainer"></div>
+      </div>
+
+      <div class="resizer-h" id="resizerL"></div>
+
+      <div class="panel center-panel" id="centerPanel">
+        <div class="tab-bar" id="editorTabs"></div>
+        <div class="editor-toolbar">
+          <div class="breadcrumbs" id="editorBreadcrumbs" style="padding:0;border:none;">
+            <span>workspace</span> <i class="fa-solid fa-chevron-right"></i> <span>no file open</span>
+          </div>
+          <div class="editor-toolbar-actions">
+            <span class="editor-file-meta" id="editorFileMeta">No file open</span>
+            <button class="btn btn-xs" id="copyPathBtn" onclick="copyActiveFilePath()" disabled>
+              <i class="fa-solid fa-copy"></i> Copy Path
+            </button>
+            <button class="btn btn-xs" id="reloadFileBtn" onclick="reloadActiveFile()" disabled>
+              <i class="fa-solid fa-rotate"></i> Reload
+            </button>
+            <button class="btn btn-primary btn-xs" id="runHtmlBtn" style="display:none;" onclick="runActiveHtmlFile()">
+              <i class="fa-solid fa-play"></i> Run HTML
+            </button>
+          </div>
+        </div>
+        <div class="editor-container-wrapper">
+          <div class="editor-pane" id="monacoEditorPane"></div>
+          <div class="editor-pane" id="monacoEditorPaneSplit" style="display:none;"></div>
+        </div>
+      </div>
+
+      <div class="resizer-h" id="resizerR"></div>
+
+      <div class="panel right-panel" id="rightPanel">
+        <div class="panel-header">
+          <h3>AI Chat</h3>
+          <span id="activeModelLabel" style="font-size:9px;color:var(--text-muted);">mock</span>
+        </div>
+        <div class="panel-content" style="display:flex;flex-direction:column;">
+          
+          <div id="reasoningContainer" class="reasoning-box" style="display:none;">
+            <i class="fa-solid fa-brain"></i> Thinking...
+          </div>
+
+          <div style="flex:1;overflow-y:auto;" id="chatScrollArea">
+            <div class="chat-thread" id="chatThread">
+              <div class="chat-message-wrapper ai-wrapper">
+                <div class="chat-avatar ai-avatar"><i class="fa-solid fa-robot"></i></div>
+                <div class="chat-bubble-enhanced ai-bubble">
+                  <div class="chat-message-text">
+                    <p>Hello! I am your AI coding assistant.</p>
+                  </div>
+                  <div class="chat-timestamp">ready</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="checkpointSection">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+              <span style="font-size:11px;font-weight:600;color:var(--text-secondary);">History</span>
+              <button class="btn" style="padding:2px 6px;font-size:10px;" onclick="undoLastCheckpoint()"><i class="fa-solid fa-undo"></i> Undo</button>
+            </div>
+            <div id="latestCheckpointLabel" style="font-size:10px;color:var(--text-muted);">No edits yet</div>
+          </div>
+
+          <div id="patchPreviewContainer" style="display:none;">
+            <div class="diff-preview-box">
+              <div class="diff-preview-header">
+                <span id="patchFileTitle">Proposed Edit</span>
+                <div>
+                  <button class="btn btn-primary btn-xs" onclick="applyProposedPatches()">Accept</button>
+                  <button class="btn btn-xs" onclick="rejectProposedPatches()">Discard</button>
+                </div>
+              </div>
+              <div class="creation-preview-tabs" id="creationPreviewTabs" style="display:none;"></div>
+              <div class="diff-preview-body" id="patchDiffBody"></div>
+            </div>
+          </div>
+
+          <div class="chat-input-wrapper">
+            <textarea id="aiMessageInput" placeholder="Ask AI... (Enter to send)" onkeydown="handleChatKeydown(event)"></textarea>
+            <div class="chat-input-row">
+              <span class="chat-input-hint"><kbd>Enter</kbd> send <kbd>Shift+Enter</kbd> line</span>
+              <div style="display:flex;gap:6px;">
+                <button class="btn btn-xs" onclick="startNewChat()"><i class="fa-solid fa-plus"></i> New</button>
+                <button class="btn btn-primary btn-xs" onclick="sendAIChatMessage()"><i class="fa-solid fa-paper-plane"></i> Ask</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="resizer-v" id="resizerB"></div>
+
+    <div class="panel bottom-panel" id="bottomPanel">
+      <div class="bottom-tabs">
+        <div class="bottom-tab active" onclick="switchBottomTab('terminal')">Terminal</div>
+        <div class="bottom-tab" onclick="switchBottomTab('output')">Output</div>
+      </div>
+      
+      <div class="bottom-tab-content" id="tabContent-terminal" style="display:flex;flex-direction:column;">
+        <div style="flex:1;overflow-y:auto;padding:4px 0;" id="terminalConsole">
+          <span style="color:var(--success);">Welcome to Antigravity Terminal.</span><br>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;border-top:1px solid var(--border);padding-top:4px;">
+          <span style="color:var(--accent);font-weight:bold;font-family:var(--font-mono);">$</span>
+          <input type="text" id="terminalInput" placeholder="Run command..." style="flex:1;background:transparent;border:none;outline:none;color:#fff;font-family:var(--font-mono);font-size:12px;" onkeydown="handleTerminalCommand(event)">
+        </div>
+      </div>
+
+      <div class="bottom-tab-content" id="tabContent-output" style="display:none;"></div>
+    </div>
+  </div>
+
+  <!-- Command Palette -->
+  <div class="overlay" id="commandPaletteOverlay" onclick="if(event.target===this)triggerCommandPalette()">
+    <div class="modal-box">
+      <input type="text" class="modal-input" id="cmdPaletteInput" placeholder="Search files or commands..." oninput="handleCmdPaletteSearch()" onkeydown="handleCmdPaletteKeyDown(event)">
+      <div class="modal-list" id="cmdPaletteList"></div>
+    </div>
+  </div>
+
+  <!-- Settings -->
+  <div class="overlay" id="settingsOverlay" onclick="if(event.target===this)closeSettings()">
+    <div class="modal-box" style="padding:20px;max-width:560px;">
+      <h3 style="margin-bottom:16px;"><i class="fa-solid fa-gear"></i> Settings</h3>
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        
+        <div>
+          <label style="font-size:11px;color:var(--text-secondary);display:block;margin-bottom:4px;">LLM Provider</label>
+          <select id="settingProvider" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);" onchange="toggleProviderSettings()">
+            <option value="mock">Mock Engine</option>
+            <option value="selenium">DeepSeek Selenium</option>
+            <option value="direct_api">Direct API</option>
+          </select>
+        </div>
+
+        <div id="seleniumCredentials" style="display:none;">
+          <div style="margin-bottom:8px;">
+            <label style="font-size:11px;color:var(--text-secondary);">Email</label>
+            <input type="text" id="settingEmail" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-secondary);">Password</label>
+            <input type="password" id="settingPassword" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+        </div>
+
+        <div id="directApiCredentials" style="display:none;">
+          <div style="margin-bottom:8px;">
+            <label style="font-size:11px;color:var(--text-secondary);">Endpoint</label>
+            <input type="text" id="settingApiEndpoint" value="https://api.openai.com/v1/chat/completions" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="font-size:11px;color:var(--text-secondary);">API Key</label>
+            <input type="password" id="settingApiKey" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-secondary);">Model</label>
+            <input type="text" id="settingApiModel" value="gpt-4o" style="width:100%;padding:8px;background:var(--surface-input);border:1px solid var(--border);color:#fff;border-radius:var(--radius-sm);">
+          </div>
+        </div>
+
+        <div id="seleniumModes" style="display:none;border-top:1px solid var(--border);padding-top:12px;">
+          <label style="font-size:11px;color:var(--text-secondary);display:block;margin-bottom:8px;">DeepSeek Modes</label>
+          
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 14 14" fill="none"><path d="M7.064 5.933c.624 0 1.13.506 1.13 1.13 0 .623-.506 1.128-1.13 1.128-.623 0-1.128-.505-1.128-1.129 0-.623.506-1.129 1.129-1.129z" fill="currentColor"/><path fill-rule="evenodd" d="M8.682.964a4.74 4.74 0 013.881.347 2.82 2.82 0 01.348 3.882 6.3 6.3 0 01-.814 1.704 3.6 3.6 0 01.94 1.91 2.82 2.82 0 01-.348 3.881 2.82 2.82 0 01-3.882.348 6.3 6.3 0 01-1.91-.94 6.3 6.3 0 01-1.703.815 2.82 2.82 0 01-3.882-.348 2.82 2.82 0 01-.347-3.882 6.3 6.3 0 01.865-1.79 5.5 5.5 0 01-.74-1.573A2.82 2.82 0 011.436 1.436a2.82 2.82 0 013.882-.347 6.3 6.3 0 011.574.74 6.3 6.3 0 011.79-.865zm2.675 7.048a5.6 5.6 0 01-1.548 1.798 4.5 4.5 0 011.345.696c.197.142.367.327.488.55.18.332.206.72.067 1.333a1.63 1.63 0 01-.839.839 1.62 1.62 0 01-1.333-.067 1.6 1.6 0 01-.55-.488 4.6 4.6 0 01-.697-1.345 5.6 5.6 0 01-1.797 1.548 5.6 5.6 0 01-1.797-1.548 4.6 4.6 0 01-.696 1.345 1.6 1.6 0 01-.55.488 1.62 1.62 0 01-1.334.067 1.63 1.63 0 01-.838-.839 1.62 1.62 0 01.067-1.333 1.6 1.6 0 01.488-.55 4.5 4.5 0 011.345-.697 5.6 5.6 0 01-1.548-1.797 5.6 5.6 0 011.548-1.797 4.5 4.5 0 01-.696-1.345 1.6 1.6 0 01-.488-.55 1.62 1.62 0 01-.067-1.334 1.63 1.63 0 01.838-.838 1.62 1.62 0 011.334.067 1.6 1.6 0 01.55.488 4.6 4.6 0 01.697 1.345 5.6 5.6 0 011.797-1.548 5.6 5.6 0 011.797 1.548 4.6 4.6 0 011.345-.697 1.6 1.6 0 01.55-.488 1.62 1.62 0 011.333-.067 1.63 1.63 0 01.839.838 1.62 1.62 0 01-.067 1.334 1.6 1.6 0 01-.488.55 4.5 4.5 0 01-1.345.696z" fill="currentColor"/></svg>
+            </div>
+            <span class="mode-toggle-label">DeepThink (R1)</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeDeepthink" onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 14 14" fill="none"><path fill-rule="evenodd" d="M7 .15a6.85 6.85 0 110 13.7A6.85 6.85 0 01.15 7 6.85 6.85 0 017 .15zM5.378 7.6c.049 1.432.27 2.697.596 3.62.186.527.396.91.6 1.15.204.24.35.28.426.28.077 0 .223-.04.427-.28.204-.24.413-.623.6-1.15.326-.923.547-2.188.595-3.62H5.378zm-3.996 0c.233 2.205 1.734 4.03 3.76 4.736-.11-.223-.21-.463-.3-.717-.379-1.074-.614-2.48-.663-4.02H1.382zm8.44 0c-.05 1.54-.285 2.945-.665 4.02-.09.253-.19.493-.3.716 2.027-.704 3.529-2.53 3.762-4.736H9.82zM7 1.35c-.077 0-.223.04-.427.28-.204.24-.413.623-.6 1.15-.326.924-.547 2.188-.595 3.62h3.244c-.049-1.432-.27-2.696-.596-3.62-.186-.527-.396-.91-.6-1.15-.204-.24-.35-.28-.426-.28zm1.856.313c.11.224.211.464.3.718.38 1.074.615 2.48.665 4.02h2.797c-.233-2.206-1.735-4.032-3.762-4.738zm-3.714 0c-2.027.706-3.528 2.532-3.76 4.738h2.796c.05-1.54.285-2.946.664-4.02.09-.254.19-.494.3-.718z" fill="currentColor"/></svg>
+            </div>
+            <span class="mode-toggle-label">Web Search</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeSearch" onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2.147h2.795c.665 0 1.287.33 1.659.882l1.972 2.927c.255.378.221.88-.08 1.222l-5.598 6.316c-.398.449-1.099.449-1.497 0l-5.596-6.316c-.302-.341-.335-.844-.08-1.222l1.971-2.927c.372-.552.994-.882 1.66-.882H8z" stroke="currentColor" stroke-width="1.3"/><path d="M3.85 6.088h8.3" stroke="currentColor" stroke-width="1.3"/></svg>
+            </div>
+            <span class="mode-toggle-label">Expert</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeExpert" checked onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+
+          <div class="mode-toggle-row">
+            <div class="mode-toggle-icon">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1.274" y="2.115" width="13.452" height="11.771" rx="3.2" stroke="currentColor" stroke-width="1.3"/><path d="M12.204 6.319a1.682 1.682 0 11-3.363 0 1.682 1.682 0 013.363 0z" stroke="currentColor" stroke-width="1.3"/><path d="M1.274 9.682c1.212-.91 1.818-1.364 2.475-1.5.541-.111 1.103-.071 1.623.116.63.227 1.166.763 2.237 1.834l3.754 3.753" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+            </div>
+            <span class="mode-toggle-label">Vision</span>
+            <label class="toggle-switch"><input type="checkbox" id="modeVision" onchange="saveModes()"><span class="toggle-slider"></span></label>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;">
+          <button class="btn" onclick="closeSettings()">Cancel</button>
+          <button class="btn btn-primary" onclick="saveSettings()">Save & Connect</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/app.js?v=3"></script>
+</body>
+</html>
